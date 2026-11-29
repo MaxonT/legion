@@ -313,7 +313,29 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
     report = rundir.init(run, profile=profile, secrets_file=secrets_file)
     if report.failed:
         raise ValueError("legion init failed: " + ", ".join(c.name for c in report.checks if c.ok is False))
+    _keep_exported(plan, cell, run, secrets_file)
     return input_hash
+
+
+def _keep_exported(plan: Plan, cell: Cell, run: Path, secrets_file: Path | None) -> None:
+    """The spec's ${VAR}s this shell filled (`export VLLM_URL=...`) go to the attempt's run.env,
+    so it reads the same offline (legion.results). Never a secret: not one the spec names, one
+    with a secret-looking name or one from the secrets file; cluster.env's stay there."""
+    # deferred, as in rundir: the name pattern lives with the controller
+    from legion.controller.localrun import SECRET_NAME
+
+    cluster = run / rundir.CLUSTER_ENV
+    # the plan's order: the shell, then the profile, then the secrets file
+    later = {**(read_env_file(cluster) if cluster.is_file() else {}),
+             **(read_file(secrets_file) if secrets_file is not None else {})}
+    exported = {
+        name: os.environ[name] for name, (_, why) in rundir.spec_keys(cell.raw).items()
+        if os.environ.get(name) and name not in later and not why.startswith("secret:")
+        and name not in rundir.TOKENS and not SECRET_NAME.search(name)
+        and os.environ[name] not in plan.credentials}
+    if exported:
+        rundir.write_run_env(run / rundir.RUN_ENV, cell.raw, str(plan.source.parent), {},
+                             rundir.InitReport(), exported)
 
 
 def _jobs_active(names: list[str]) -> bool:
