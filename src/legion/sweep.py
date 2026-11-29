@@ -267,6 +267,9 @@ class Attempt(BaseModel):
     failure: str | None = None
     note: str | None = None
     input_hash: str | None = None
+    # the attempt's identity as legion.results reads it: the cell's run and this attempt's N
+    run_id: str | None = None
+    attempt: int | None = None
 
 
 class _Paused(Exception):
@@ -552,20 +555,24 @@ def _attempts(root: Path, cell: Cell) -> list[Path]:
 
 
 def _rows(root: Path, plan: Plan) -> list[dict]:
+    """One row per cell. `run_id` and each attempt's `attempt_id` are legion.results'."""
+    sweep_id = json.loads((root / "sweep.json").read_text())["id"]
     rows = []
     for cell in plan.cells:
         attempts = []
         for path in _attempts(root, cell):
             run = path.parent
             attempt = _load(run)
-            attempts.append({"run": str(run.relative_to(root)), "status": attempt.phase,
-                             "failure": attempt.failure, "note": attempt.note})
+            attempts.append({"run": str(run.relative_to(root)), "attempt_id": run.name,
+                             "status": attempt.phase, "failure": attempt.failure,
+                             "note": attempt.note})
         selected = attempts[-1] if attempts else {}
         artifacts = None
         if selected.get("status") == "completed":
             relative = Path(selected["run"])
             artifacts = str(relative / "results" / relative.name)
-        rows.append({**cell.describe(), "status": selected.get("status", "pending"),
+        rows.append({**cell.describe(), "run_id": f"sweep-{sweep_id}-{cell.key}",
+                     "status": selected.get("status", "pending"),
                      "selected_attempt": selected.get("run"), "artifacts": artifacts, "attempts": attempts})
     return rows
 
@@ -662,9 +669,10 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
                         break
                     pending.pop(0)
                     if run is None:
-                        run = root / cell.key / f"sweep-{sweep_id}-{cell.key}-r{index}"
+                        run_id = f"sweep-{sweep_id}-{cell.key}"
+                        run = root / cell.key / f"{run_id}-r{index}"
                         run.mkdir(parents=True, exist_ok=True)
-                        _save(run, Attempt())
+                        _save(run, Attempt(run_id=run_id, attempt=index))
                     say(f"{run.name}: {_load(run).phase}")
                     future = pool.submit(_run_attempt, plan, cell, run, profile, secrets_file, stop, init_lock)
                     active[future] = (cell, run, index)

@@ -40,6 +40,10 @@ zero counts as a completed result. Attempts with replaced workers are kept
 separate because their artifact copies can be incomplete. [Slurm result
 preservation](https://github.com/huggingface/legion/issues/121)
 
-`rows.jsonl` has one row per cell with its task pin, input fingerprint, attempt
-history and the selected completed artifact directory. Each experiment can
-read the verifier files there to compute its team and sweep scores.
+`rows.jsonl` has one row per cell with its `run_id`, task pin, input fingerprint,
+attempt history (each attempt's `attempt_id` is its run directory's name) and the
+selected completed artifact directory. Each attempt's `attempt.json` records the
+same `run_id` and its attempt number, so `legion.results.load(<attempt dir>)` gives
+matching IDs, with each agent's outcome and reward ([run results](results.md)).
+Each experiment can read the verifier files there to compute its team and sweep
+scores.

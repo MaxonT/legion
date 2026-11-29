@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 import legion
-from legion import client, ops, rundir
+from legion import client, ops, results, rundir
 from legion.cli import app
 from legion.harbor.results import write_json
 from legion.sweep import Attempt, make_plan
@@ -257,3 +257,8 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     else:
         assert (root / row["artifacts"] / "agent-001" / "trials" / artifact.parent.name
                 / "result.json").samefile(artifact)
+    # legion.results names the attempt as the row does
+    r = results.load(run)
+    assert (r.run_id, r.attempt_id, r.attempt) == (row["run_id"], run.name, 0)
+    assert row["run_id"] == f"sweep-test-{plan.cells[0].key}"
+    assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
