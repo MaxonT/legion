@@ -1,0 +1,23 @@
+name: ${RUN_NAME:-imo-proofbench-solo}
+model: ${MODEL:-Qwen/Qwen3.8-27B}
+naming: consecutive-id
+inference:
+  urls:
+    - ${SERVER_URL}
+  api_key_env: HF_INFERENCE_TOKEN
+  # For Qwen3.8 thinking use xhigh (not high); its template accepts xhigh, medium, low.
+  reasoning_effort: ${REASONING_EFFORT:-off}
+task:
+  repo: https://huggingface.co/datasets/HuggingFaceSwarms/IMO-ProofBench
+  selector: ${TASK_ID}
+  revision: 706935f0f3421427ede77f9bc47dc2d2b706f7de
+agents:
+  count: 1
+environment:
+  backend: ${ENV_BACKEND:-podman}
+workers:
+  agents_per_worker: 1
+  turn_timeout: 30m
+limits:
+  run_timeout_seconds: 2400
+  agent_max_turns: 60
