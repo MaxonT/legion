@@ -21,18 +21,22 @@ holds plain Harbor tasks only ([docs/tasks.md](../docs/tasks.md#where-things-liv
 ```text
 experiments/<exp>/
   spec.yaml        # the entry point: `legion launch experiments/<exp>`; variants as more specs
+  sweep.yaml       # a `legion sweep` matrix over the spec, if any
   team.md          # the spec's team_file, if any
   prompts/         # role and loop prompts, if any
-  tools/           # the spec's tools_dir: legion tools only this experiment uses
-  score.py         # scorers or metrics over a run's results, and sweep scripts, if any
   README.md        # what it needs, what it costs, how to launch it
 ```
 
+- No scorers, metrics or analysis scripts. Grading is the task's Harbor verifier
+  ([docs/tasks.md](../docs/tasks.md#grade-in-the-verifier)); read rewards and outcomes across
+  runs with [`legion.results`](../docs/results.md). Tools the agents call go in legion's built-in
+  tools ([docs/tools.md](../docs/tools.md)), not a per-experiment `tools/`.
 - The spec loads with `Spec.load` and launches with `legion launch`. No other config format or
   a dataset's own CLI as the entry point.
-- Pin the dataset with `task.revision`. Never point `tools_dir`, `team_file` or another path
-  into a dataset download (`../../<dataset>/...`): the experiment then depends on where someone
-  downloaded it and on files the pinned revision doesn't cover. Copy what legion needs here.
+- Pin the dataset with `task.revision`. Never point `team_file`, a prompt or another path into
+  a dataset download (`../../<dataset>/...`): the experiment then depends on where someone
+  downloaded it and on files the pinned revision doesn't cover. Copy the team text and prompts
+  here; tools go in the built-in tools.
 - Task text and `team.md` don't name tool commands (`legion-tool ...`); legion's agent
   instructions describe the tools.
 
