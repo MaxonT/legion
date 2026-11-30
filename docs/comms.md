@@ -20,8 +20,8 @@ workers a run may have:
 | `message_board:` | the board | workers |
 |---|---|---|
 | (no `space_id` or `url`) | a local msgboard on the worker, its agents on a mounted socket | the agents on one worker share it; another worker has its own. Not on hf-sandbox or e2b (no mounts) |
-| `space_id: name` or `ns/name`, `private: false` | the upstream Space board: the worker deploys it (`msgboard.space.deploy`, a new operator token each time), waits up to `startup_timeout_seconds` (900 s) for it, prints a single-use admin invite, and at the end revokes its agents' tokens; the Space keeps running | one: every worker that starts deploys it again and rotates the operator token, so `legion launch` refuses a run of more than one worker (count the roles and `agents_per_worker`). The worker needs `HF_TOKEN` (write access to the Space and its bucket). On remote compute, hf-sandbox or e2b `private: false` is required (a private Space's gate would need that token in every agent's container) |
-| `url: https://...`, `token_env: NAME` | a board that is up, e.g. a Space deployed once; every worker joins its agents with the operator token in `NAME` | any number |
+| `space_id: name` or `ns/name`, `private: false` | the upstream Space board: the worker deploys it (`msgboard.space.deploy`, a new operator token each time), waits up to `startup_timeout_seconds` (900 s) for it, prints a single-use admin invite, and at the end revokes its agents' tokens; the Space keeps running | one: every worker that starts deploys it again and rotates the operator token, so `legion launch` refuses a run of more than one worker (count the roles and `agents_per_worker`). The worker needs `HF_TOKEN` (write access to the Space and its bucket). Agents never get a Hub token: on docker and podman they reach a private Space through the worker's socket proxy, which adds the gate token (and checks `rules` if set); sandbox agents (no socket) need a public Space, else the board is refused at start |
+| `url: https://...`, `token_env: NAME` | a board that is up, e.g. a Space deployed once; every worker joins its agents with the operator token in `NAME`. A private Space is refused at start, as above | any number |
 
 experiments/mini-swarm is a Space board on one local worker; experiments/pybot a
 `url` board shared by one HF Jobs worker per lane. Agents reach a Space or `url` board over HTTPS: on
@@ -127,7 +127,8 @@ per-agent proxy on the worker, before a post reaches the board; the agent reads 
 
 An empty text is always refused. `threads: per_topic` is not enforced (`message_board.post`
 names no thread), and the counts behind `max_posts`, `min_post_gap` and `max_channels_per_agent` restart when the
-agent moves to another worker. With `transport: http` (no mounts, e.g. hf-sandbox) there is no proxy and the rules are not
+agent moves to another worker. With `transport: http` (no mounts, e.g. hf-sandbox, and every role of a run whose
+roles use more than one backend: [harnesses](harnesses.md#backends-per-role)) there is no proxy and the rules are not
 enforced; each Trial start records a `message_board.warning` event. Use a dedicated board per run: with
 the same operator token, another run's agents of the same names re-join them, and this run's
 tokens stop working.

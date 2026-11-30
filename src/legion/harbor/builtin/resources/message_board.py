@@ -23,6 +23,10 @@ legion's additions (lines marked `legion:`; unused options keep the upstream beh
 - `kickoff`: posted once to the first channel at start (every worker posts it under one key).
 - `private: false` with a reused Space that is private: start fails (a private Space's gate
   would need the HF token in every agent's container).
+- Agents never get a Hub token: behind a private Space's gate, agents that mount a socket
+  (transport unix) go through the rule proxy, which adds it on the worker (and checks rules
+  only if set); agents that reach the board directly (transport http, sandboxes) are refused
+  at start.
 - A worker restarted on the same state dir (local compute shares it) renames the earlier
   `operator.token` to `operator.token.<ns>` instead of failing to create it.
 """
@@ -188,6 +192,7 @@ class Resource:
         self.proxy_client = self.proxy_directory = None
         self.adding = asyncio.Lock()
         self.warning = None
+        self.gated = False  # legion: a private Space's gate (start): agents go through a proxy
         if self.options.rules is not None and self.options.transport == "http":
             self.warning = "board rules are not enforced: transport http has no rule proxy"
         if self.options.url:  # legion: a board that is already up
@@ -212,8 +217,20 @@ class Resource:
                 )
             self.secrets.append(self.hf_token)
 
-    def _ruled(self):  # legion:
-        return self.options.rules is not None and self.options.transport == "unix"
+    def _ruled(self):  # legion: agents go through a proxy here: for the rules or the gate
+        return self.options.transport == "unix" and (self.options.rules is not None or self.gated)
+
+    def _gated(self):  # legion:
+        """The board is a private Space: its gate refuses a call without a Hub token."""
+        if self.space is not None:
+            return self.space.private
+        if not (httpx.URL(self.options.url or "").host or "").endswith(".hf.space"):
+            return False
+        try:
+            with httpx.Client(base_url=self.url, timeout=15) as probe:
+                return probe.get("/v1/health").status_code in (401, 403, 404)
+        except httpx.HTTPError:  # unreachable: the board's own start says so
+            return False
 
     def _gate(self):
         """Client options for a private Space: its gate takes the launcher's HF token."""
@@ -244,6 +261,13 @@ class Resource:
                         f"Board Space {self.space.space_id} is private (message_board.private: "
                         "false): make it public or use another Space"
                     )
+            self.gated = await asyncio.to_thread(self._gated)  # legion:
+            if self.gated and self.options.transport != "unix":
+                raise RuntimeError(
+                    f"Board {self.url} is a private Space, whose gate takes a Hub token, and "
+                    "agents never get one: agents that cannot mount this worker's proxy socket "
+                    "(sandboxes, transport http) need a public Space"
+                )
             # Retries outlast a restart that follows wait_ready().
             self.client = Client(
                 self.url,
@@ -494,11 +518,7 @@ class Resource:
     def bind(self, name):
         credential = self.credentials[name]
         env = {"MSGBOARD_URL": self.url, "MSGBOARD_TOKEN": credential["token"]}
-        gate = self._gate()
-        if gate:
-            # Client.from_env sends the gate credential and board token separately.
-            env["MSGBOARD_HF_TOKEN"] = gate["headers"]["Authorization"].removeprefix("Bearer ")
-        mounts = []
+        mounts = []  # legion: never a Hub token (a private Space's gate): start() refused those
         hosts = [urlsplit(self.url).hostname]
         source = self._proxy(name) if self._ruled() else self.socket_path  # legion: or a proxy
         if self._ruled():  # legion: the agent's token, the board's path and gate stay with its proxy
@@ -861,7 +881,7 @@ class Resource:
                 headers[gate.get("token_header", "Authorization")] = (
                     token if gate else f"Bearer {token}")
                 kind = None
-                if self.command == "POST":
+                if self.command == "POST" and rules is not None:  # a gate-only proxy checks none
                     kind = "post" if target.path.endswith("/messages") else (
                         "channel" if target.path.endswith("/v1/channels") else None)
                 with lock if kind else contextlib.nullcontext():
