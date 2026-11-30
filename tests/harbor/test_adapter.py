@@ -750,6 +750,23 @@ async def test_unmounted_sessions_reach_home_at_rollover_and_close(fakes, tmp_pa
     assert lines(a) == 4 and len(fakes.trials) == 2  # what BucketSync pushes after a drain
 
 
+@pytest.mark.parametrize("message, transient", [
+    ("Connection error.", True),
+    ("connect ECONNREFUSED 10.0.0.5:8000", True),
+    ("other side closed", True),
+    ("504 Gateway Time-out", True),
+    ("429 Too Many Requests", True),
+    ("400 Bad Request: invalid tool schema", False),
+    ("400 tool output: curl: (7) Failed to connect: Connection refused", False),  # quoted agent text
+    ("Error: Unterminated string in JSON at position 12", False),
+    ("API Error: 504 Gateway Timeout", True),  # Claude Code's words
+    ("API Error: 400 tool output: Connection refused", False),
+    ("unexpected status 400 Bad Request: tool output: request timed out", False),
+])
+def test_model_server_failures_are_transient(message, transient):
+    assert transient_error(message) is transient
+
+
 async def test_rate_limited_turns_do_not_end_the_trial(fakes, tmp_path):
     a = adapter(tmp_path)
     _, events = await start(a)
