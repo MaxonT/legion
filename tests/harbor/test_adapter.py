@@ -10,6 +10,9 @@ import math
 import re
 import shlex
 import shutil
+import threading
+import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,6 +38,7 @@ from legion.worker.harbor import HarborHost
 
 from .test_envs import compose
 from .test_launch import FakeTrial
+from .test_verifier import SECRETS, VALUES, bad_reward, verifier
 
 EXAMPLES = Path(__file__).parent / "examples"
 TASK = {
@@ -72,6 +76,7 @@ class Fakes:
         self.route_gate = None  # set: `ip route` (a Trial network's first command) waits for it
         self.steps = False  # True: the verifier's files land as a multi-step Trial's
         self.compose = True  # the environment's Harbor docker_compose capability (sidecars)
+        self.verify = None  # set: verify(trial_dir) is the verifier (a real one: test_verifier)
         self.task = None  # set: the Trials' Harbor Task (its task.toml: how long they grade)
 
     def gate(self, n):
@@ -273,8 +278,16 @@ class Trial(FakeTrial):
         if self.fakes.verify_gate:
             await self.fakes.verify_gate.wait()
         self.verified = True
-        self.result.verifier_result = VerifierResult(rewards={"reward": self.fakes.reward})
         trial_dir = self.config.trials_dir / self.config.trial_name  # as Harbor leaves it
+        if self.fakes.verify is not None:  # Harbor records its error, then the result
+            try:
+                self.result.verifier_result = await self.fakes.verify(trial_dir)
+            except Exception as exc:  # noqa: BLE001 - as Harbor's Trial.run
+                self.result.exception_info = ExceptionInfo.from_exception(exc)
+                (trial_dir / "exception.txt").write_text("".join(traceback.format_exception(exc)))
+            (trial_dir / "result.json").write_text(self.result.model_dump_json())
+            return self.result
+        self.result.verifier_result = VerifierResult(rewards={"reward": self.fakes.reward})
         verifier = trial_dir / ("steps/check/verifier" if self.fakes.steps else "verifier")
         verifier.mkdir(parents=True, exist_ok=True)
         (verifier / "reward.txt").write_text("1")
@@ -1542,6 +1555,119 @@ async def test_a_cancelled_trial_is_not_kept(fakes, tmp_path):
     await read(events, "turn_ended")
     await a.close(0)
     assert fakes.trials[0].cancelled and not (a.home / "results").exists()
+
+
+async def judged(fakes, tmp_path, monkeypatch):
+    """An adapter whose Trial's real verifier (test_verifier) fails with an error quoting a
+    `task.secrets` value, which reaches the Trial's exception and result after the verifier's
+    own scrub; after one turn. Results kept in tmp_path/results too."""
+    for name, value in VALUES.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+
+    async def verify(trial_dir):
+        v, _ = verifier(monkeypatch, tmp_path / "judged", secrets=SECRETS, script=bad_reward,
+                        trial_dir=trial_dir)
+        return await v.verify()
+
+    fakes.verify = verify
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    return a
+
+
+def assert_scrubbed(a, tmp_path, kept_home=True, trial=None):
+    config = (trial or a.trial).config
+    trial_dir = config.trials_dir / config.trial_name
+    kept = tmp_path / "results" / "swarm" / a.agent / "trials" / config.trial_name
+    assert "[redacted]" in (kept / "result.json").read_text()
+    for folder in (trial_dir, kept, *([a.home / "results"] if kept_home else [])):
+        files = [p for p in folder.rglob("*") if p.is_file()]
+        assert files and not [p for p in files if "s3cret" in p.read_bytes().decode()]
+
+
+async def test_every_rolled_over_trial_is_scrubbed_and_kept_whatever_its_id(
+        fakes, tmp_path, clock, monkeypatch):
+    """Five Trials in a row (trial_hours), each verified with an error quoting a `task.secrets`
+    value: each one's files are scrubbed and kept in the results dir, even when every Trial has
+    the same id() (a freed Trial's id is often a later one's)."""
+    monkeypatch.setattr(harbor_adapter, "id", lambda obj: 0, raising=False)
+    for name, value in VALUES.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LEGION_RESULTS_DIR", str(tmp_path / "results"))
+
+    async def verify(trial_dir):
+        v, _ = verifier(monkeypatch, tmp_path / "judged" / trial_dir.name, secrets=SECRETS,
+                        script=bad_reward, trial_dir=trial_dir)
+        return await v.verify()
+
+    fakes.verify = verify
+    a = adapter(tmp_path, trial_hours=1)
+    _, events = await start(a)
+    for prompt in "abcd":
+        clock[0] += 3600  # the Trial's time is up: it is verified, and the prompt starts the next
+        await asyncio.wait_for(asyncio.shield(a._run), 30)
+        await a.send(prompt)
+        await read(events, "turn_ended")
+    await a.close()
+    assert [t.config.trial_name for t in fakes.trials] == [
+        f"agent-0000-t{n}" for n in range(1, 6)]
+    for trial in fakes.trials:
+        assert_scrubbed(a, tmp_path, kept_home=False, trial=trial)
+
+
+async def test_a_verifier_error_quoting_a_secret_is_kept_scrubbed(fakes, tmp_path, monkeypatch):
+    """The adapter scrubs the Trial dir of its verifier's values (legion.harbor.verifier,
+    through legion.redact) before keeping its results, and its kept copy too."""
+    a = await judged(fakes, tmp_path, monkeypatch)
+    result = await a.close()
+    assert "s3cret-judge" in result.exception_info.exception_message  # Harbor's, in memory
+    assert_scrubbed(a, tmp_path)
+
+
+async def test_close_scrubs_a_trial_whose_end_was_not_handled_yet(fakes, tmp_path, monkeypatch):
+    """run() done but its done callback (_ended) not run yet when close() goes on: close()
+    starts the same scrub itself and waits for it before keeping or returning anything; the
+    late _ended reuses it."""
+    original = HarborAdapter._ended
+    monkeypatch.setattr(HarborAdapter, "_ended", lambda self, trial, task: (
+        asyncio.get_running_loop().call_later(0.3, original, self, trial, task)))
+    a = await judged(fakes, tmp_path, monkeypatch)
+    result = await a.close()
+    assert result is not None and result.exception_info is not None
+    assert_scrubbed(a, tmp_path)
+    await asyncio.sleep(0.5)  # the late _ended: nothing scrubbed or kept twice, nothing fails
+    assert len(a._finishing) == 1 and all(t.done() for t in a._finishing.values())
+    assert_scrubbed(a, tmp_path)
+
+
+async def test_a_cancelled_close_does_not_cut_the_scrub_short(fakes, tmp_path, monkeypatch):
+    """close() cancelled while the ended Trial's files are scrubbed: the scrub (and the results
+    dir copy after it) still finishes, and nothing is kept in the synced home."""
+    from legion.harbor import verifier as verifier_module
+
+    started, real = threading.Event(), verifier_module.scrub_trial
+
+    def slow(trial_dir):
+        started.set()
+        time.sleep(0.3)
+        return real(trial_dir)
+
+    monkeypatch.setattr(verifier_module, "scrub_trial", slow)
+    a = await judged(fakes, tmp_path, monkeypatch)
+    closing = asyncio.create_task(a.close())
+    await asyncio.to_thread(started.wait, 5)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    for _ in range(100):
+        if all(t.done() for t in a._finishing.values()):
+            break
+        await asyncio.sleep(0.05)
+    assert_scrubbed(a, tmp_path, kept_home=False)
+    assert not (a.home / "results").exists()
 
 
 async def test_unmounted_failed_turn_does_not_replay_previous_output(fakes, tmp_path):
