@@ -990,6 +990,7 @@ def record_heartbeat(store: Store, worker_id: str, hb: WorkerHeartbeat, now: dat
             if body not in queued:
                 store.enqueue_command(worker_id, body)
             continue
+        inc = f"{worker_id}:{w['incarnation']}" if w.get("incarnation") else worker_id
         store.record_agent_heartbeat(
             ah.name,
             {
@@ -1008,6 +1009,7 @@ def record_heartbeat(store: Store, worker_id: str, hb: WorkerHeartbeat, now: dat
             },
             ah.tokens,
             cost_fn,
+            incarnation=inc,
         )
     if not hb.draining and not w["retire_at"]:
         _reassign_missing(store, w, {ah.name for ah in hb.agents}, queued)
