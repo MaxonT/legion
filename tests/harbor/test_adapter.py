@@ -575,6 +575,37 @@ async def test_pi_gets_inference_max_tokens(fakes, tmp_path, max_tokens):
     await a.close()
 
 
+@pytest.mark.parametrize("effort,expected", [
+    (None, None),
+    ("off", {"enable_thinking": False}),
+    ("on", {"enable_thinking": True}),
+    ("low", {"enable_thinking": True, "reasoning_effort": "low"}),
+])
+async def test_pi_gets_the_resolved_thinking_template_options(fakes, tmp_path, effort, expected):
+    ts = endpoint_spec({"urls": ["http://model:8000/v1"],
+                        "api_format": "vllm_chat_completions", "reasoning_effort": effort})
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    try:
+        _, events = await start(a)
+        await a.send("go")
+        await read(events, "turn_ended")
+        provider = pi_models(fakes)
+        assert provider["api"] == "openai-completions"
+        assert "--thinking" not in fakes.pi[0]
+        [model] = provider["models"]
+        if expected is None:
+            assert "compat" not in model and "reasoning" not in model
+        else:
+            assert model["reasoning"] is True
+            assert model["compat"] == {
+                "supportsDeveloperRole": False,
+                "thinkingFormat": "chat-template",
+                "chatTemplateKwargs": expected,
+            }
+    finally:
+        await a.close()
+
+
 async def test_pi_reaches_this_machine_through_podman(fakes, tmp_path):
     """`localhost` is the host as podman containers reach it, allowlisted; a server you run takes
     no key (Pi gets a placeholder). A running Trial keeps its endpoint and allowlist: a changed
