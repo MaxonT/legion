@@ -38,17 +38,31 @@ import os
 import random
 import shlex
 import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from legion.models import DEAD_AFTER, HEARTBEAT_INTERVAL, TypeSpec, parse_duration
+from legion.redact import TMP_SUFFIX, secret_forms, write_scrubbed
 from legion.secrets_file import exposed
 from legion.worker.adapters.base import AdapterEvent, EventQueue, ResumeError
-from legion.worker.harbor import TRIAL_RESULTS, keep_results, results_dir
+from legion.worker.harbor import (
+    TRIAL_RESULTS,
+    TRIAL_VIEW,
+    keep_redacted,
+    keep_results,
+    redact_env,
+    resource_secrets,
+    results_dir,
+    secret_values,
+    trial_secrets,
+)
+from legion.worker.sync import PART_SUFFIX
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +91,7 @@ class HarborAdapter:
         self.attempt = 0  # Trials started for this agent here
         self.trial: Any = None
         self._success: dict[str, Any] | None = None
+        self._held: set[str] = set()  # every Trial's secrets (secrets())
         self._success_error: str | None = None
         self._success_watcher: asyncio.Task | None = None
         self._pinger: asyncio.Task | None = None  # the latest Trial's sandbox heartbeat
@@ -100,29 +115,64 @@ class HarborAdapter:
         return sorted((self.home / "sessions").rglob("*.jsonl"))
 
     def artifact_files(self) -> list[Path]:
-        return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()]
+        """The kept Trials' files, without those still being written (write_scrubbed's
+        TMP_SUFFIX, a restore's PART_SUFFIX)."""
+        return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()
+                and not p.name.endswith((TMP_SUFFIX, PART_SUFFIX))]
+
+    def secrets(self) -> set[str]:
+        """Every secret to keep out of this agent's kept files: its current Trial's, those of
+        every earlier Trial here (rotated gateway tokens), and the worker's (HarborHost.secrets:
+        other agents' and the resources' credentials; without a host, its resources' own)."""
+        own = trial_secrets(self.trial) if self.trial is not None else set()
+        if hasattr(self.host, "secrets"):
+            return own | self._held | self.host.secrets()
+        return own | self._held | secret_values(values=resource_secrets(self.resources))
 
     def _keep_result(self) -> None:
-        """Keep grading evidence in the synced harness home, without credential-bearing config."""
-        from legion.harbor.results import write_json
-
+        """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
+        `harbor view` reads it from the bucket): result.json and config.json, the ATIF
+        agent/trajectory.json, verifier/ and artifacts/ (a multi-step Trial's under steps/), with
+        every form of every secret this worker holds replaced (secrets(), scrub). Harbor's own
+        result.json and config.json are kept, or the in-memory ones when Harbor wrote none or an
+        unreadable one; their secret env values become REDACTED, never Harbor's partial masks.
+        The folder is built outside `results/` (a sync running meanwhile never sees it half
+        written) and then renamed into place."""
         trial = self.trial
-        destination = self.home / "results" / trial.config.trial_name
-        destination.mkdir(parents=True, exist_ok=True)
-        if self.result is not None:
-            summary = self.result.model_dump(mode="json", include={
-                "trial_name", "task_name", "task_id", "task_checksum", "verifier_result",
-                "verifier_environment_mode", "started_at", "finished_at"})
-            summary["exception_type"] = (self.result.exception_info.exception_type
-                                         if self.result.exception_info else None)
-            write_json(destination / "result.json", summary)
-        write_json(destination / "success.json", self._success)
-        source = trial.config.trials_dir / trial.config.trial_name / "artifacts"
-        for path in source.rglob("*"):
-            if path.is_file() and not path.is_symlink():
-                target = destination / "artifacts" / path.relative_to(source)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+        results = self.home / "results"
+        destination = results / trial.config.trial_name
+        results.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".legion-keep-", dir=self.home))
+        old = None
+        try:
+            forms = secret_forms(self.secrets())
+            keep_redacted(trial.config.trials_dir / trial.config.trial_name, staging,
+                          TRIAL_VIEW, forms)
+            for name, model in (("config.json", trial.config), ("result.json", self.result)):
+                path, data = staging / name, None
+                if path.is_file():
+                    with suppress(ValueError):  # unreadable: the in-memory model instead
+                        data = json.loads(path.read_text())
+                    data = data if isinstance(data, dict) else None
+                if data is None and model is not None:
+                    data = json.loads(model.model_dump_json())
+                if data is None:
+                    continue
+                redact_env(data.get("config") or {} if name == "result.json" else data)
+                if name == "result.json":  # what readers of the earlier summary look up
+                    data.setdefault("exception_type", (data.get("exception_info") or {}).get(
+                        "exception_type"))
+                write_scrubbed(path, json.dumps(data, indent=2).encode(), forms)
+            write_scrubbed(staging / "success.json",
+                           json.dumps(self._success, indent=2).encode(), forms)
+            if destination.exists() or destination.is_symlink():  # a relaunch reuses t1
+                old = Path(tempfile.mkdtemp(prefix=".legion-old-", dir=self.home))  # (#121)
+                destination.rename(old / "trial")
+            staging.rename(destination)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+            if old is not None:
+                shutil.rmtree(old, ignore_errors=True)
 
     def alive(self) -> bool:
         return self._run is not None and not self._run.done()
@@ -229,7 +279,9 @@ class HarborAdapter:
                 finally:
                     self._closing = False
                     self._prompts = asyncio.Queue()
-        if run is not None and run.done():
+        # a cancelled Trial (close(0): a preemption, an abandoned worker) is not verified: no
+        # kept copy, and no time spent from the preemption budget
+        if run is not None and run.done() and not run.cancelled() and timeout != 0:
             try:
                 await asyncio.to_thread(self._keep_result)
             except Exception as exc:  # noqa: BLE001 - cleanup must still stop the environment
@@ -432,6 +484,10 @@ class HarborAdapter:
         self._creating = True
         try:
             trial = await launch.Trial.create(tc)
+            held = trial_secrets(trial, values=[key] if key else [])  # the key behind a gateway
+            self._held |= held
+            if hasattr(self.host, "remember"):
+                self.host.remember(held)
             if self._closes:  # closed while this Trial was being created
                 await self._drop_network(networks)  # a close may have taken self._network
                 raise RuntimeError("agent closed")

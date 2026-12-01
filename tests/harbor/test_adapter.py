@@ -18,9 +18,11 @@ from harbor.agents.factory import AgentFactory
 from harbor.environments.base import ExecResult
 from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.models.agent.context import AgentContext
-from harbor.models.trial.result import ExceptionInfo
+from harbor.models.trial.config import TrialConfig
+from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
+from legion import secrets_file
 from legion.harbor import agent as legion_agent
 from legion.harbor import launch, networking
 from legion.harbor.agent import LegionPi
@@ -29,6 +31,7 @@ from legion.models import VERIFY_WAIT, Inference
 from legion.worker.adapters import harbor as harbor_adapter
 from legion.worker.adapters.base import ResumeError, transient_error
 from legion.worker.adapters.harbor import HarborAdapter, make_adapter
+from legion.worker.harbor import HarborHost
 
 from .test_envs import compose
 from .test_launch import FakeTrial
@@ -1370,7 +1373,7 @@ async def test_sidecar_success_survives_until_verification(fakes, tmp_path, body
             assert fakes.trials[0].verified
             saved = a.home / "results" / a.trial.config.trial_name / "result.json"
             assert saved in a.artifact_files()
-            assert "config" not in json.loads(saved.read_text())
+            assert "test-inference-secret" not in saved.read_text()
     finally:
         await a.close(0)
 
@@ -1453,14 +1456,78 @@ async def test_a_sandbox_that_stops_answering_mid_turn_ends_its_trial(fakes, tmp
     await a.close(0)
 
 
-async def test_close_preserves_verifier_without_success_check(fakes, tmp_path):
+async def test_close_keeps_the_trial_as_harbor_wrote_it_without_secrets(fakes, tmp_path,
+                                                                          monkeypatch):
+    """The synced harness home gets the Trial's files that `harbor view` reads: Harbor's result
+    and config, the ATIF trajectory, verifier/ and artifacts/ (a multi-step Trial's under steps/),
+    with no form of any secret the worker holds in any of them: the inference key (as written,
+    masked by Harbor), a secrets-file value whatever its name (JSON-escaped, twice), another
+    agent's token on this worker. Nothing is read through a symlink."""
+    monkeypatch.setitem(secrets_file._secrets, "BOARD_INVITE", "invité-code-0042")
     a = adapter(tmp_path)
     _, events = await start(a)
     await a.send("a")
     await read(events, "turn_ended")
+    host = HarborHost(tmp_path / "host")  # the worker's: another agent's token is held there
+    host.remember({"peer-agent-token-123"})
+    a.host = host
+    trial = a.trial.config.trials_dir / a.trial.config.trial_name
+    secret, masked = "test-inference-secret", "test****ret"
+    invite = json.dumps(json.dumps({"code": "invité-code-0042"}))  # escaped twice, ASCII
+    leak = json.dumps({"steps": [{"source": "agent", "message": f"env: HF_TOKEN={secret}"},
+                                 {"source": "agent", "message": masked},
+                                 {"source": "agent", "message": "peer-agent-token-123"}]})
+    outside = tmp_path / "outside"
+    (outside / "verifier").mkdir(parents=True)
+    (outside / "verifier" / "host.txt").write_text("not the Trial's")
+    config = json.loads(a.trial.config.model_dump_json())  # as Harbor writes it at start
+    config["agent"]["env"]["MSGBOARD_TOKEN"] = "abcd****xyz"
+    for name, text in [("agent/trajectory.json", leak),
+                       ("verifier/test-stdout.txt", f"{secret}\n{invite}\nshe said invité-code-0042"),
+                       ("artifacts/app/answer.txt", "42"), ("steps/check/artifacts/out.txt", "ok"),
+                       ("config.json", json.dumps(config))]:
+        (trial / name).parent.mkdir(parents=True, exist_ok=True)
+        (trial / name).write_text(text)
+    (trial / "artifacts" / "link").symlink_to(trial / "verifier" / "test-stdout.txt")
+    (trial / "steps" / "evil").symlink_to(outside)  # a symlinked parent: never followed
     await a.close()
-    saved = a.home / "results" / a.trial.config.trial_name / "result.json"
-    assert json.loads(saved.read_text())["verifier_result"]["rewards"] == {"reward": 1.0}
+    kept = a.home / "results" / a.trial.config.trial_name
+    files = {p.relative_to(kept).as_posix() for p in kept.rglob("*") if p.is_file()}
+    assert files == {"result.json", "config.json", "success.json", "agent/trajectory.json",
+                     "verifier/reward.txt", "verifier/test-stdout.txt",
+                     "artifacts/app/answer.txt", "steps/check/artifacts/out.txt"}
+    for f in files:
+        text = (kept / f).read_text()
+        for value in (secret, masked, "abcd****xyz", "invit", "peer-agent-token-123"):
+            assert value not in text, (f, value)
+    result = TrialResult.model_validate_json((kept / "result.json").read_text())
+    assert result.verifier_result.rewards == {"reward": 1.0}
+    kept_config = TrialConfig.model_validate_json((kept / "config.json").read_text())
+    assert kept_config.agent.env["MSGBOARD_TOKEN"] == "[redacted]"
+    assert json.loads((kept / "agent/trajectory.json").read_text())["steps"][0]["message"] == (
+        "env: HF_TOKEN=[redacted]")
+
+
+async def test_a_config_that_is_not_an_object_falls_back_to_harbors_model(fakes, tmp_path):
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    (a.trial.config.trials_dir / a.trial.config.trial_name / "config.json").write_text("[]")
+    await a.close()
+    kept = a.home / "results" / a.trial.config.trial_name / "config.json"
+    assert TrialConfig.model_validate_json(kept.read_text()).trial_name == a.trial.config.trial_name
+
+
+async def test_a_cancelled_trial_is_not_kept(fakes, tmp_path):
+    """close(0) (a preemption, an abandoned worker) cancels the Trial unverified: nothing is
+    kept, and no time goes to it."""
+    a = adapter(tmp_path)
+    _, events = await start(a)
+    await a.send("a")
+    await read(events, "turn_ended")
+    await a.close(0)
+    assert fakes.trials[0].cancelled and not (a.home / "results").exists()
 
 
 async def test_unmounted_failed_turn_does_not_replay_previous_output(fakes, tmp_path):
@@ -1488,3 +1555,32 @@ async def test_turn_cap_is_reported_as_max_turns(fakes, tmp_path, monkeypatch, h
     ended = [e for e in await read(events, "turn_ended") if e.kind == "turn_ended"]
     assert ended[0].status == "completed" and ended[0].data["reason"] == "max_turns"
     await a.close()
+
+
+PI_SESSION = [
+    {"type": "session", "version": 3, "id": "s1", "timestamp": "2026-12-01T09:00:00.000Z",
+     "cwd": "/"},
+    *[{"type": "message", "id": f"m{i}", "parentId": f"m{i - 1}" if i > 1 else None,
+       "timestamp": f"2026-12-01T09:0{i}:00.000Z", "message": m} for i, m in enumerate([
+           {"role": "user", "content": [{"type": "text", "text": "turn 1"}]},
+           {"role": "assistant", "model": "m", "usage": {"input": 10, "output": 100},
+            "content": [{"type": "text", "text": "one"}]},
+           {"role": "user", "content": [{"type": "text", "text": "turn 2"}]},
+           {"role": "assistant", "model": "m", "usage": {"input": 20, "output": 7},
+            "content": [{"type": "text", "text": "two"}]}], 1)]]
+
+
+def test_a_trials_own_turns_are_not_copied_context(tmp_path):
+    """Harbor's Pi resets its session baseline on every `--continue` turn: without the Trial's
+    own baseline (TurnServer._trial_usage_start), every turn but the last would be marked as
+    copied context in agent/trajectory.json, and its output tokens left out."""
+    sessions = tmp_path / "pi" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / "s.jsonl").write_text("".join(json.dumps(e) + "\n" for e in PI_SESSION))
+    pi = LegionPi(logs_dir=tmp_path, model_name="m")
+    pi._session_usage_start = {"s.jsonl": 3}  # Harbor's, after the second turn's resume
+    pi._trial_usage_start = {}  # a fresh Trial: nothing before its first turn
+    pi.populate_context_post_run(AgentContext())
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    assert not any(step.get("is_copied_context") for step in trajectory["steps"])
+    assert trajectory["final_metrics"]["total_completion_tokens"] == 107
