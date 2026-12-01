@@ -146,13 +146,18 @@ def test_a_slurm_podman_spec_with_board_rules_compiles(monkeypatch, pins):
 
 
 def test_the_pybot_spec_compiles(monkeypatch, pins):
-    monkeypatch.delenv("PYBOT_TASK_REVISION", raising=False)  # the spec's default: the pinned commit
-    env = {"BUCKET_ID": "ns/runs", "BOARD_URL": "https://board.example",
-           "WORLD_URL": "https://world.example", "PYBOT_REPO": "ns/bot"}
+    """An env world behind the gateway: the world job's launcher reads its block and roster."""
+    env = {"BUCKET_ID": "ns/runs", "BOARD_URL": "https://board.example", "PYBOT_REPO": "ns/bot"}
     swarm = experiment_spec(monkeypatch, pins, "pybot",
-                            "8b9329d60446fc9212ba32b24ee80353474ef1f9", env)
-    assert (swarm.types["steward"].name_prefix, swarm.types["answers"].name_prefix) == (
-        "steward-", None)
+                            "429f866a6f310358120ca838a7f2066003cdb27e", env)
+    assert all("PYBOT_ENV_SECRET" in ts.secrets for ts in swarm.types.values())
+    assert all("world.*" in ts.harbor.config["tools"] for ts in swarm.types.values())
+    config, names = env_world.load(EXPERIMENTS / "pybot" / "spec.yaml", {})
+    assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}pybot:7860"
+    uploads = {t["name"]: t["x-legion-workspace"]["arg"] for t in config.manifest()["tools"]
+               if "x-legion-workspace" in t}
+    assert uploads == {"open_pr": "path", "run_bot": "ref_or_path"}
+    assert names[0] == "agent-001" and len(names) == 10
 
 
 def test_the_antbench_spec_compiles(monkeypatch, pins):
