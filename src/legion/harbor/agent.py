@@ -429,11 +429,11 @@ class TurnServer:
             await asyncio.wait_for(self.idle.wait(), STOP_GRACE)
 
 
-def _default_pi_max_tokens(window: object) -> int | None:
+def _default_pi_max_tokens(window: int | None) -> int | None:
     """Default Pi `maxTokens` when `inference.max_tokens` is unset: `DEFAULT_PI_MAX_TOKENS`,
-    clamped to `window - OUTPUT_MARGIN_TOKENS` when a positive context window is known.
-    Returns None if that leaves no room (< 1) so Pi's existing value is left untouched."""
-    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+    clamped to `window - OUTPUT_MARGIN_TOKENS` when `window` is known (None if that leaves < 1
+    token, leaving Pi's own default untouched)."""
+    if window is None:
         return DEFAULT_PI_MAX_TOKENS
     room = window - OUTPUT_MARGIN_TOKENS
     return None if room < 1 else min(DEFAULT_PI_MAX_TOKENS, room)
@@ -458,15 +458,17 @@ class LegionPi(TurnServer, Pi):
     def _build_custom_models_json(self, access, model_id):
         """Harbor's models.json with the channel's endpoint: its base URL, the model's
         `contextWindow` (Pi's default is 128000, more than many servers take), `maxTokens`
-        (`inference.max_tokens`, else `DEFAULT_PI_MAX_TOKENS` clamped to the known context
-        window minus `OUTPUT_MARGIN_TOKENS`; Pi also clamps each request to the room left) and
-        the provider's `headers` (behind a gateway also X-World-Token, `$NAME` like the key: Pi
+        (`inference.max_tokens`, else `DEFAULT_PI_MAX_TOKENS` clamped to `Channel.context_window`
+        minus `OUTPUT_MARGIN_TOKENS`; Pi also clamps each request to the room left) and the
+        provider's `headers` (behind a gateway also X-World-Token, `$NAME` like the key: Pi
         resolves header values as it does apiKey). A copy (no secret: the key is a `$NAME`
         reference) goes to the Trial's agent dir, for the operator."""
         models = super()._build_custom_models_json(access, model_id)
         ch = getattr(self, "channel", None)
         if models is None or ch is None:
             return models
+        max_tokens = (ch.max_tokens if ch.max_tokens is not None
+                      else _default_pi_max_tokens(ch.context_window))
         for provider in models["providers"].values():
             if ch.base_url:
                 provider["baseUrl"] = ch.base_url
@@ -478,12 +480,8 @@ class LegionPi(TurnServer, Pi):
             for model in provider["models"]:
                 if ch.context_window:
                     model["contextWindow"] = ch.context_window
-                if ch.max_tokens is not None:
-                    model["maxTokens"] = ch.max_tokens
-                else:
-                    max_tokens = _default_pi_max_tokens(model.get("contextWindow"))
-                    if max_tokens is not None:
-                        model["maxTokens"] = max_tokens
+                if max_tokens is not None:
+                    model["maxTokens"] = max_tokens
         with suppress(OSError):
             (self.logs_dir / "models.json").write_text(json.dumps(models, indent=2) + "\n")
         return models

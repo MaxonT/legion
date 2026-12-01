@@ -66,7 +66,7 @@ inference:
 | `api_key_env` | The env var that holds the key (never the key itself). Default: `HF_TOKEN` for `hf_router` and `hf_jobs`, none for `urls`. Empty is unset, so `${KEY_ENV:-}` makes it optional. |
 | `max_working` | See [`max_working`](#max_working). |
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
-| `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, clamped to `context_window - 4096` when a smaller context window is known. Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
+| `max_tokens` | The output cap per model call (request), passed to Pi as `maxTokens`. Unset: 32768, or the served context window minus 4096 if that is less (Pi's own 16384 when the window is 4096 or less). Pi harness only ([below](#output-tokens)). Not `loop.while.agent_output_tokens`, the agent's budget across turns. |
 | `reasoning_effort` | Pi's `--thinking` level (`off` ... `max`). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
 | `api_format` | The API Pi speaks to the endpoints: `openai_chat_completions` (the default), `openai_responses` or `anthropic_messages` ([below](#api-format)). |
@@ -438,8 +438,8 @@ such defaults on the server (vLLM can set default chat-template arguments at sta
 ## Output tokens
 
 Legion sets Pi's `maxTokens` per model call to `inference.max_tokens`, or `32768` by default
-(clamped to `context_window - 4096` when the model's context window is smaller, and left to Pi
-if the window is `<= 4096`). A thinking model can spend more than that on reasoning alone, and
+(clamped to the served context window minus 4096 if that is less, or left to Pi's own `16384`
+when the window is `<= 4096`). A thinking model can spend more than that on reasoning alone, and
 the reply is cut off at the cap. Raise it for such models, in the run's block or a role's or
 type's own:
 
@@ -456,8 +456,10 @@ checks it against its own `context_window`, the apply and preflight against the 
 model is served with (pinned as above), and a value that does not fit is refused before any
 probe call. Pi also lowers each request to the room the conversation leaves. Only Pi takes it:
 a Codex or Claude Code role or type that sets it is refused at launch and at apply.
-Preflight keeps its small probe (1024 tokens), so it does not check that a provider accepts the
-larger value.
+
+Preflight keeps its small probe (1024 tokens), so it does not check that a provider accepts
+either the `32768` default or a larger explicit `max_tokens`; set `inference.max_tokens`
+explicitly for any endpoint or router model with a smaller per-request output cap.
 
 `max_tokens` caps each request; `loop.while.agent_output_tokens` is a different limit, an
 agent's output budget summed over all its turns. That budget is checked between loop prompts,

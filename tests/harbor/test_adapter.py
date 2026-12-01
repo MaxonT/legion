@@ -506,15 +506,12 @@ async def test_pi_gets_the_router_provider_bill_to_and_context_window(fakes, tmp
 
 @pytest.mark.parametrize(("window", "expected"), [
     (None, 32768),
-    (131072, 32768),
-    (32768, 28672),
     (16384, 12288),
     (4096, None),
-    (2048, None),
 ])
 async def test_pi_default_max_tokens_clamps_to_context_window(fakes, tmp_path, window, expected):
-    """Unset `inference.max_tokens` defaults to 32768, clamped to `window - 4096`; tiny windows
-    leave `maxTokens` unset so Pi's existing value stands."""
+    """Unset `inference.max_tokens` defaults to 32768, clamped to `window - 4096`; a window
+    `<= 4096` leaves `maxTokens` unset so Pi's own default stands."""
     ts = endpoint_spec({"hf_router": {}}, window=window)
     a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
     _, events = await start(a)

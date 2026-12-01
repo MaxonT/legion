@@ -22,7 +22,7 @@ The task verifier (`tests/test.sh` + `tests/grade_task.py`) runs in a dedicated 
 - `JUDGE_MODEL` (default: `moonshotai/Kimi-K3.1-Pro`).
 - `JUDGE_BASE_URL` (default: `https://router.huggingface.co/v1`; must match `allowed_hosts` when allowlisted).
 
-Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs (and by default in `spec.yaml` / `solo.yaml` via `MAX_TOKENS`), and `65536` by default in `hf-jobs-thinking.yaml`. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, `MAX_TOKENS=65536`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
+Each spec sets `inference.max_tokens` explicitly: `32768` in the non-thinking specs (and by default in `spec.yaml` / `solo.yaml` via `MAX_TOKENS`), and `65536` by default in `hf-jobs-thinking.yaml`. Because explicit `max_tokens` must leave 4096 tokens of the served context window for input, `spec.yaml` and `solo.yaml` require a window of at least `MAX_TOKENS + 4096` (`36864` at the default, `69632` at `MAX_TOKENS=65536`; lower e.g. `MAX_TOKENS=28672` for a 32k server). Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, `MAX_TOKENS=65536`, and `AGENT_OUTPUT_TOKENS` to at least `MAX_TOKENS` (`65536`, as in `hf-jobs-thinking.yaml`, and higher for multi-round discussion since it counts reasoning tokens).
 
 ## Launch (local)
 
@@ -54,7 +54,7 @@ RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/imo-proofbench/hf-jo
 
 ## Solo versus team evaluation
 
-`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no `32,768` loop output-token cap or final reminder prompt, and does not self-terminate. Team runs (`spec.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder.
+`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no `agent_output_tokens` budget or final reminder prompt, and does not self-terminate. Team runs (`spec.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder.
 
 For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 
