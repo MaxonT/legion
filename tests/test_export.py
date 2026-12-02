@@ -482,7 +482,7 @@ def test_derived_latency_replays_the_five_rules(tmp_path):
                                    PI_GLOB) for name, e in sessions.items()]
     summaries[1][0]["parent"] = latency.parent_of(events)
     assert summaries[1][0] == {"format": latency.FORMAT, "agent": "worker", "harness": "pi",
-                               "parent": "lead", "skipped": 0}
+                               "parent": "lead", "skipped": 0, "sources": {"s.jsonl": 975}}
     derived = latency.derive(summaries, latency.Board(board), prefill_rate=100, decode_rate=10)
     assert derived["agents"] == {"lead": 67.6, "peer": 34.5, "worker": 40.6}
     assert (derived["latency_s"], derived["critical_agent"]) == (67.6, "lead")
@@ -639,3 +639,49 @@ def test_an_unreadable_session_or_board_never_stops_the_export(run, tmp_path, mo
         "latency_s": None, "error": "OSError: disk gone"}
     rows = [json.loads(line) for line in (tmp_path / "o3/index.jsonl").read_text().splitlines()]
     assert {r["latency_s"] for r in rows} == {None}
+
+
+def test_the_workers_record_matches_reading_the_sessions_and_export_prefers_it(run, tmp_path):
+    """A Recorder fed burst by burst (a line half written at one update, a file that shrank, a
+    Claude Code file that repeats another's history) gives the summary that reading the
+    finished sessions gives. The export reads a record that still matches the sessions, and
+    reads the sessions when they changed after it."""
+    lines = [json.dumps(e) + "\n" for e in pi_entries(
+        ("call", 1, 1000, 50, [("a", "cat x", "x", 3, 2000)]), ("user", 4, "Next."),
+        ("call", 5, 1300, 20, []), ("compaction", 6, 1200, 60), ("call", 7, 400, 5, []))]
+    session = tmp_path / "home" / "sessions" / "s.jsonl"
+    write(session, "".join(lines[:2]) + lines[2][:10])  # the turn's last line is being written
+    recorder = latency.Recorder("a", "pi", session.parent, PI_GLOB)
+    recorder.update()
+    write(session, "".join(lines))
+    record = recorder.update()
+    assert record == latency.summarize("a", "pi", session.parent, PI_GLOB)
+    write(session.parent.parent / latency.RECORD, latency.dumps(record))
+    assert latency.recorded(session.parent.parent, PI_GLOB) == record
+    with session.open("a") as f:
+        f.write(lines[-1])  # sessions that grew after the record
+    assert latency.recorded(session.parent.parent, PI_GLOB) is None
+    write(session, "".join(lines[:2]))  # one that shrank (a cut download): read over
+    assert recorder.update() == latency.summarize("a", "pi", session.parent, PI_GLOB)
+    write(session, "".join(lines) + lines[0][:-1])  # a last line without its newline: counted
+    assert latency.summarize("a", "pi", session.parent, PI_GLOB)[0]["skipped"] == 1
+
+    def call(t, mid, prompt):
+        return {"type": "assistant", "timestamp": at(t), "message": {
+            "id": mid, "usage": {"input_tokens": prompt, "output_tokens": 1}, "content": []}}
+    root = tmp_path / "claude"  # Claude Code resumed into a new file, named to sort first, that
+    jsonl(root / "s1.jsonl", [call(1, "m1", 100_000)])  # repeats the history: one conversation
+    recorder = latency.Recorder("b", "claude-code", root, PI_GLOB)
+    recorder.update()
+    jsonl(root / "0-resumed.jsonl", [call(1, "m1", 100_000), call(2, "m2", 101_000)])
+    record = recorder.update()
+    assert record == latency.summarize("b", "claude-code", root, PI_GLOB)
+    assert [r["new"] for r in record[1:]] == [100_000, 1000]
+
+    home = run / "agent" / "agent-001" / "harness"
+    record = latency.summarize("agent-001", "pi", home / "sessions", PI_GLOB)
+    record[1:] = [{"type": "call", "ts": T0, "new": 0, "out": 500}]  # 10 s: not the sessions'
+    write(home / latency.RECORD, latency.dumps(record))
+    out = tmp_path / "out"
+    assert CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)]).exit_code == 0
+    assert json.loads((out / RUN / "latency.json").read_text())["agents"]["agent-001"] == 10.0

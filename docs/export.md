@@ -128,15 +128,21 @@ What each harness records, and what is approximated:
 - A tool call is classified by the first `legion-tool NAME` its command runs: words in its
   arguments (a report that mentions `message_board.wait`) do not change it.
 
-**How it is computed.** Pass 1 reads each agent's session files line by line (a process pool for
-many agents, at most as many as its CPU quota allows and 16) into a summary that keeps no text,
-written one after another to `<job>/latency.jsonl` (each starts with its header line). Pass 2 indexes the board once and replays the summaries in
+**How it is computed.** Pass 1 turns each agent's session files into a summary that keeps no
+text. The worker records it at the end of every burst, reading only the lines the burst added, as
+`harness/latency.jsonl` next to the sessions it syncs. The export uses that record when it still
+matches the sessions (its header's `sources` gives the bytes read of each file), and otherwise
+reads the session files line by line itself (a process pool for many agents, at most as many as
+its CPU quota allows and 16): older runs, or sessions that changed after the agent's last burst.
+Both give the same summary. The export writes every agent's summary one after another to
+`<job>/latency.jsonl` (each starts with its header line). Pass 2 indexes the board once and
+replays the summaries in
 wall-clock order at the given rates. The summary format, `legion-latency/1`, one JSON object
 per line, times in epoch seconds and tokens (not seconds); pass 2 refuses another format:
 
 | line | fields |
 |---|---|
-| header (first) | `format`, `agent`, `harness`, `parent`, `skipped` |
+| header (first) | `format`, `agent`, `harness`, `parent` (null in the worker's record; the export sets it from legion's event log), `skipped`, `sources` (bytes read of each session file) |
 | `call` | `ts` (the call ended), `new` (new prompt tokens), `out` (output tokens) |
 | `tool` | `start`, `ts`: tools ran then (disjoint; waits left out) |
 | `prompt` | `ts`, `notice` (the notice line, if any) |

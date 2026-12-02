@@ -4,7 +4,9 @@ Avalon-M1, Appendix C.2. The rules, what each harness records and the summary fo
 
 Two passes, so a run of many large sessions fits in memory:
 - pass 1 (`summarize`), per agent: stream its session files and keep only a summary, never
-  their text. `summarize_all` runs agents in a process pool.
+  their text. The worker records it after every burst (`Recorder`, reading only new lines), and
+  `summarize` uses that record while it still matches the sessions. `summarize_all` runs agents
+  in a process pool.
 - pass 2 (`derive`): index the board once, merge the summaries in wall-clock order, and apply
   the rules at the given rates.
 """
@@ -27,6 +29,7 @@ from legion.controller.loop import NOTICE_HEAD
 from legion.redact import safe_file
 
 FORMAT = "legion-latency/1"
+RECORD = "latency.jsonl"  # the summary the worker records in the agent's harness home
 PREFILL_RATE = 15_000.0  # tokens/s, the paper's constants
 DECODE_RATE = 50.0
 POOL_MIN = 8  # agents: fewer are summarized in this process (a pool costs more than it saves)
@@ -60,28 +63,32 @@ def _text(content) -> str:
                      if isinstance(b, dict))
 
 
-def entries(path: Path, bad: list[int] | None = None):
-    """The timestamped JSON objects of a JSON-lines file (a session, legion's event log), read
-    line by line; a line that is not a JSON object is counted in `bad[0]`."""
-    with path.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                entry = None
-            if not isinstance(entry, dict):
-                if bad is not None and line.strip():
-                    bad[0] += 1
-                continue
-            if entry.get("timestamp") is not None:
-                yield entry
+def entries(lines, bad: list[int] | None = None):
+    """The timestamped JSON objects of JSON lines (an open file, a list); a line that is not a
+    JSON object is counted in `bad[0]`."""
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            entry = None
+        if not isinstance(entry, dict):
+            if bad is not None and line.strip():
+                bad[0] += 1
+            continue
+        if entry.get("timestamp") is not None:
+            yield entry
 
 
 class _Pass1:
-    """One agent's summary as its sessions are read."""
+    """One agent's summary as its session lines are fed in, in any number of steps."""
 
-    def __init__(self) -> None:
+    def __init__(self, harness: str) -> None:
+        self.feed = {"pi": self.pi, "codex": self.codex, "claude-code": self.claude_code}[harness]
         self.calls: list[tuple[float, int, int, bool, object]] = []  # ts, prompt, out, full, chain
+        self.merged: dict[str, tuple] = {}  # Claude Code: a call per message.id
+        self.called: dict = {}  # a tool call's id -> (its start, kind)
+        self.done: set = set()  # Claude Code: tool results already counted
+        self.totals: dict = {}  # Codex: each rollout's last token total
         self.tools: list[tuple[float, float]] = []
         self.events: list[dict] = []
         self.bad = [0]
@@ -118,9 +125,98 @@ class _Pass1:
             event["notice"] = text.split(NOTICE_HEAD, 1)[1].split("\n", 1)[0]
         self.events.append(event)
 
-    def summary(self, agent: str, harness: str, parent: str | None) -> list[dict]:
+    def entry(self, path: Path, e: dict) -> None:
+        """One session entry; an unreadable one is counted, never raised."""
+        try:
+            self.feed(path, _ts(e["timestamp"]), e)
+        except BAD:
+            self.bad[0] += 1
+
+    def pi(self, path: Path, ts: float, e: dict) -> None:
+        """Pi: assistant `usage` per call, `compaction` records with their own usage, and each
+        toolResult's `durationMs` (its end is the entry's time)."""
+        m = e.get("message") or {}
+        usage = e.get("usage") if e.get("type") == "compaction" else m.get("usage")
+        if usage:
+            prompt = sum(_int(usage.get(k)) for k in ("input", "cacheRead", "cacheWrite"))
+            self.calls.append((ts, prompt, _int(usage.get("output")),
+                               e.get("type") == "compaction", path))
+        if m.get("role") == "assistant":
+            for b in m.get("content") or ():
+                if isinstance(b, dict) and b.get("type") == "toolCall":
+                    self.called[path, b.get("id")] = (ts, self.kind(b.get("name"), b.get("arguments")))
+        elif m.get("role") == "toolResult":
+            start, kind = self.called.pop((path, m.get("toolCallId")), (ts, None))
+            if (ms := m.get("durationMs")) is not None:
+                start = ts - float(ms) / 1000
+            self.tool(start, ts, kind, _text(m.get("content")))
+        elif m.get("role") == "user":
+            self.prompt(ts, _text(m.get("content")))
+
+    def codex(self, path: Path, ts: float, e: dict) -> None:
+        """Codex: `token_count` closes each model call (`last_token_usage`, whose input
+        includes the cached tokens); a tool runs from its call item to its output item."""
+        p = e.get("payload") or {}
+        kind = p.get("type")
+        if kind == "token_count":
+            info = p.get("info") or {}
+            u = info.get("last_token_usage")
+            if u and info.get("total_token_usage") != self.totals.get(path):  # repeats: one call
+                self.totals[path] = info.get("total_token_usage")
+                self.calls.append((ts, _int(u.get("input_tokens")), _int(u.get("output_tokens")),
+                                   False, path))
+        elif e.get("type") == "compacted" or kind == "context_compacted":
+            self.calls.append((ts, 0, 0, True, path))  # no usage recorded for the summary call
+        elif e.get("type") != "response_item":
+            return
+        elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
+            args = p.get("arguments") or p.get("input") or p.get("action")
+            self.called[path, p.get("call_id")] = (ts, self.kind(p.get("name"), args))
+        elif kind in ("function_call_output", "custom_tool_call_output"):
+            start, tool = self.called.pop((path, p.get("call_id")), (ts, None))
+            self.tool(start, ts, tool, _text(p.get("output")))
+        elif kind == "message" and p.get("role") == "user":
+            self.prompt(ts, _text(p.get("content")))
+
+    def claude_code(self, path: Path, ts: float, e: dict) -> None:
+        """Claude Code: one assistant entry per content block, so a call (`message.id`) is
+        counted once with its largest output; a tool runs from its tool_use to its tool_result.
+        A Task subagent's calls (its sidechain) are charged as calls of their own context and its
+        tools as the agent's tools, so the Task tool's own wall time is not counted. A resumed
+        session's repeated history counts once, in the one main conversation whatever its file."""
+        m = e.get("message") or {}
+        side = e.get("isSidechain") or "subagents" in path.parts
+        chain = ("side", e.get("agentId") or path) if side else None
+        if e.get("type") == "system" and e.get("subtype") == "compact_boundary":
+            self.calls.append((ts, 0, 0, True, chain))  # no usage recorded for the summary call
+        elif e.get("type") == "assistant":
+            u = m.get("usage") or {}
+            prompt = sum(_int(u.get(k)) for k in (
+                "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            key = m.get("id") or object()  # no id: a call of its own
+            old = self.merged.get(key, (ts, prompt, 0, False, chain))
+            self.merged[key] = (max(ts, old[0]), prompt,
+                                max(_int(u.get("output_tokens")), old[2]), False, old[4])
+            for b in m.get("content") or ():
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in self.done:
+                    self.called.setdefault(b.get("id"), (ts, self.kind(b.get("name"), b.get("input"))))
+        elif e.get("type") == "user":
+            content = m.get("content")
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            for b in blocks or ():
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and not side:  # a sidechain's is the Task's
+                    self.prompt(ts, b.get("text") or "")
+                elif b.get("type") == "tool_result" and b.get("tool_use_id") not in self.done:
+                    self.done.add(b.get("tool_use_id"))
+                    start, kind = self.called.pop(b.get("tool_use_id"), (ts, None))
+                    self.tool(start, ts, kind, _text(b.get("content")))
+
+    def summary(self, agent: str, harness: str) -> list[dict]:
         records, prev = [], {}
-        for ts, prompt, out, full, chain in sorted(self.calls, key=lambda c: c[0]):
+        calls = sorted([*self.calls, *self.merged.values()], key=lambda c: c[0])
+        for ts, prompt, out, full, chain in calls:
             if not (prompt or full):
                 continue  # a call without usage (an error, a synthetic message)
             last = prev.get(chain, 0)
@@ -137,131 +233,85 @@ class _Pass1:
         records += [{"type": "tool", "ts": end, "start": start} for start, end in blocks]
         records += self.events
         records.sort(key=lambda r: r["ts"])
-        return [{"format": FORMAT, "agent": agent, "harness": harness, "parent": parent,
+        return [{"format": FORMAT, "agent": agent, "harness": harness, "parent": None,
                  "skipped": self.bad[0]}, *records]
 
 
-def pi(paths: list[Path], s: _Pass1) -> None:
-    """Pi sessions: assistant `usage` per call, `compaction` records with their own usage, and
-    each toolResult's `durationMs` (its end is the entry's time)."""
-    for path in paths:
-        called: dict[str, tuple[float, tuple | None]] = {}
-        for e in entries(path, s.bad):
-            try:
-                ts, m = _ts(e["timestamp"]), e.get("message") or {}
-                usage = e.get("usage") if e.get("type") == "compaction" else m.get("usage")
-                if usage:
-                    prompt = sum(_int(usage.get(k)) for k in ("input", "cacheRead", "cacheWrite"))
-                    s.calls.append((ts, prompt, _int(usage.get("output")),
-                                    e.get("type") == "compaction", path))
-                if m.get("role") == "assistant":
-                    for b in m.get("content") or ():
-                        if isinstance(b, dict) and b.get("type") == "toolCall":
-                            called[b.get("id")] = (ts, s.kind(b.get("name"), b.get("arguments")))
-                elif m.get("role") == "toolResult":
-                    start, kind = called.get(m.get("toolCallId"), (ts, None))
-                    if (ms := m.get("durationMs")) is not None:
-                        start = ts - float(ms) / 1000
-                    s.tool(start, ts, kind, _text(m.get("content")))
-                elif m.get("role") == "user":
-                    s.prompt(ts, _text(m.get("content")))
-            except BAD:
-                s.bad[0] += 1
+class Recorder:
+    """Pass 1 kept up to date: each `update()` reads only the session lines added since the last
+    one. The worker keeps one per agent and records its summary after every burst; `summarize`
+    reads a finished agent with a new one. Either way the same lines give the same summary."""
 
+    def __init__(self, agent: str, harness: str, sessions: Path, glob: str) -> None:
+        self.agent, self.harness, self.sessions, self.glob = agent, harness, sessions, glob
+        self.state = _Pass1(harness)
+        self.read: dict[Path, int] = {}  # bytes read of each session file (whole lines)
 
-def codex(paths: list[Path], s: _Pass1) -> None:
-    """Codex rollouts: `token_count` closes each model call (`last_token_usage`, whose input
-    includes the cached tokens); a tool runs from its call item to its output item."""
-    for path in paths:
-        called: dict[str, tuple[float, tuple | None]] = {}
-        total = None
-        for e in entries(path, s.bad):
-            try:
-                ts, p = _ts(e["timestamp"]), e.get("payload") or {}
-                kind = p.get("type")
-                if kind == "token_count":
-                    info = p.get("info") or {}
-                    u = info.get("last_token_usage")
-                    if u and info.get("total_token_usage") != total:  # repeated counts: one call
-                        total = info.get("total_token_usage")
-                        s.calls.append((ts, _int(u.get("input_tokens")),
-                                        _int(u.get("output_tokens")), False, path))
-                elif e.get("type") == "compacted" or kind == "context_compacted":
-                    s.calls.append((ts, 0, 0, True, path))  # no usage recorded for the summary
-                elif e.get("type") != "response_item":
-                    continue
-                elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
-                    args = p.get("arguments") or p.get("input") or p.get("action")
-                    called[p.get("call_id")] = (ts, s.kind(p.get("name"), args))
-                elif kind in ("function_call_output", "custom_tool_call_output"):
-                    start, tool = called.pop(p.get("call_id"), (ts, None))
-                    s.tool(start, ts, tool, _text(p.get("output")))
-                elif kind == "message" and p.get("role") == "user":
-                    s.prompt(ts, _text(p.get("content")))
-            except BAD:
-                s.bad[0] += 1
+    def update(self) -> list[dict]:
+        """The summary, after reading what the session files gained (never through a link out of
+        their folder). The header's `sources` gives the bytes read of each file, so a reader can
+        tell whether the summary still matches the sessions. A file that shrank or went away
+        starts the summary over; harness session files only grow, so a same-size rewrite is not
+        looked for."""
+        root = self.sessions
+        if any(not p.is_file() or p.stat().st_size < n for p, n in self.read.items()):
+            self.state, self.read = _Pass1(self.harness), {}
+        for path in sorted(p for p in root.glob(self.glob) if safe_file(root, p.relative_to(root))):
+            with path.open("rb") as f:
+                f.seek(self.read.setdefault(path, 0))
+                for e in entries(self._lines(path, f), self.state.bad):
+                    self.state.entry(path, e)
+        summary = self.state.summary(self.agent, self.harness)
+        summary[0]["sources"] = {p.relative_to(root).as_posix(): n for p, n in sorted(self.read.items())}
+        return summary
 
-
-def claude_code(paths: list[Path], s: _Pass1) -> None:
-    """Claude Code sessions: one assistant entry per content block, so a call (`message.id`) is
-    counted once with its largest output; a tool runs from its tool_use to its tool_result. A
-    Task subagent's calls (its sidechain) are charged as calls of their own context and its tools
-    as the agent's tools, so the Task tool's own wall time is not counted."""
-    calls: dict = {}
-    called: dict = {}
-    done: set = set()
-    for path in paths:
-        for e in entries(path, s.bad):
-            try:
-                ts, m = _ts(e["timestamp"]), e.get("message") or {}
-                side = e.get("isSidechain") or "subagents" in path.parts
-                chain = ("side", e.get("agentId") or path) if side else path
-                if e.get("type") == "system" and e.get("subtype") == "compact_boundary":
-                    s.calls.append((ts, 0, 0, True, chain))  # no usage recorded for the summary
-                elif e.get("type") == "assistant":
-                    u = m.get("usage") or {}
-                    prompt = sum(_int(u.get(k)) for k in (
-                        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-                    key = str(m.get("id") or id(e))
-                    old = calls.get(key, (ts, prompt, 0, False, chain))
-                    calls[key] = (max(ts, old[0]), prompt,
-                                  max(_int(u.get("output_tokens")), old[2]), False, old[4])
-                    for b in m.get("content") or ():
-                        if isinstance(b, dict) and b.get("type") == "tool_use":
-                            called.setdefault(b.get("id"), (ts, s.kind(b.get("name"), b.get("input"))))
-                elif e.get("type") == "user":
-                    content = m.get("content")
-                    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-                    for b in blocks or ():
-                        if not isinstance(b, dict):
-                            continue
-                        if b.get("type") == "text" and not side:  # a sidechain's is the Task's
-                            s.prompt(ts, b.get("text") or "")
-                        elif b.get("type") == "tool_result" and b.get("tool_use_id") not in done:
-                            done.add(b.get("tool_use_id"))  # a resumed session repeats its history
-                            start, kind = called.get(b.get("tool_use_id"), (ts, None))
-                            s.tool(start, ts, kind, _text(b.get("content")))
-            except BAD:
-                s.bad[0] += 1
-    s.calls += calls.values()
-
-
-PARSERS = {"pi": pi, "codex": codex, "claude-code": claude_code}
+    def _lines(self, path: Path, f):
+        """The file's whole lines from where the last update stopped, one at a time; a line
+        still being written waits for the next update."""
+        for raw in f:
+            if not raw.endswith(b"\n"):
+                return
+            self.read[path] = self.read.get(path, 0) + len(raw)
+            yield raw.decode("utf-8", errors="replace")
 
 
 def summarize(agent: str, harness: str, sessions: Path, glob: str) -> list[dict]:
     """Pass 1: an agent's summary from its `harness/sessions` folder (the session files `glob`
-    names, never through a link out of it). Its `parent` is left to the caller (`parent_of`)."""
-    s = _Pass1()
-    paths = sorted(p for p in sessions.glob(glob) if safe_file(sessions, p.relative_to(sessions)))
-    PARSERS[harness](paths, s)
-    return s.summary(agent, harness, None)
+    names, never through a link out of it): the worker's record while it still matches them
+    (`recorded`), else read from them, with a last line that lacks its newline counted in
+    `skipped`. Its `parent` is left to the caller (`parent_of`)."""
+    if (summary := recorded(sessions.parent, glob)) is not None:
+        return summary
+    summary = Recorder(agent, harness, sessions, glob).update()
+    summary[0]["skipped"] += sum(
+        (sessions / name).stat().st_size > n for name, n in summary[0]["sources"].items())
+    return summary
+
+
+def recorded(home: Path, glob: str) -> list[dict] | None:
+    """The summary the worker recorded in the harness home `home`, when it still matches the
+    session files there (each one's size is what it read); else None, and the sessions are read
+    instead (an older run, or sessions that changed after the agent's last turn)."""
+    path, sessions = safe_file(home, RECORD), home / "sessions"
+    if path is None or not sessions.is_dir():
+        return None
+    try:
+        with path.open(encoding="utf-8") as f:
+            summary = [json.loads(line) for line in f]
+        sizes = {p.relative_to(sessions).as_posix(): p.stat().st_size for p in sessions.glob(glob)
+                 if safe_file(sessions, p.relative_to(sessions))}
+        if summary[0]["format"] == FORMAT and summary[0]["sources"] == sizes:
+            return summary
+    except (*BAD, OSError):
+        pass
+    return None
 
 
 def parent_of(events: Path) -> str | None:
     """The spawning agent, from legion's event log (`session_started`)."""
-    return next((e["data"]["parent"] for e in entries(events)
-                 if isinstance(e.get("data"), dict) and e["data"].get("parent")), None)
+    with events.open(encoding="utf-8", errors="replace") as f:
+        return next((e["data"]["parent"] for e in entries(f)
+                     if isinstance(e.get("data"), dict) and e["data"].get("parent")), None)
 
 
 def _summarize(job: tuple) -> list[dict]:

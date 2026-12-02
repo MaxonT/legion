@@ -252,6 +252,9 @@ the bucket alone, without the Slurm run directory:
                                    collected artifacts, such as app/answer.txt; a multi-step
                                    Trial's are under steps/<name>/
   success.json                     the success check's last answer, if any
+<bucket>/<swarm>/<type>/<agent>/harness/sessions/, latency.jsonl
+                                   the harness's raw sessions and their latency summary
+                                   (docs/export.md, "Derived latency")
 <bucket>/<swarm>/_workers/<worker>/resources/<name>/  the resources' exports (board.jsonl, channels.json)
 ```
 
