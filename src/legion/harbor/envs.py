@@ -239,7 +239,8 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
     - the HF token through `secret_env()`: a Slurm worker has it in its secrets file, not in
       os.environ; unset, huggingface_hub's own lookup, as in Harbor.
     The sandbox keeps both for its later calls (kill cancels the job in its owner's namespace).
-    `upload_dir` does not keep the files' owner (below)."""
+    `exec` runs as the requested user, and `upload_dir` (as root, as on docker) does not keep
+    the files' owner (below)."""
 
     def __init__(self, *args, namespace: str | None = None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -276,6 +277,19 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
             self._sandbox = None
             raise
 
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        """Harbor 0.25.0's hf-sandbox ignores `user` and runs every command as root (a task's
+        `[agent] user` too), so a non-root user's command runs under util-linux `runuser`
+        (no login: Harbor's env kept, HOME/USER/LOGNAME the user's; a name, or a uid with a
+        passwd entry). An image without `runuser` (or without the user) fails the command:
+        never root in its place. runuser lowers the soft open-files limit to 1024 (65536 as
+        root in a sandbox): the user's command gets root's back."""
+        user = self._resolve_user(user)
+        if user is not None and str(user) not in ("root", "0"):
+            command = (f"runuser -u \"$(id -nu {shlex.quote(str(user))})\" -- "
+                       f"bash -c \"ulimit -Sn $(ulimit -Sn); \"{shlex.quote(command)}")
+        return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec,
+                                  user="root")  # resolved here: Harbor's default_user not again
 
     async def upload_dir(self, source_dir, target_dir: str) -> None:
         """Harbor 0.25.0's, extracting with `--no-same-owner`. The archive carries the files'
@@ -288,7 +302,7 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
         await asyncio.to_thread(sandbox.files.write, remote_tar, buffer.getvalue())
         tar, target = shlex.quote(remote_tar), shlex.quote(target_dir)
         result = await self.exec(f"mkdir -p {target} && tar --no-same-owner -xzf {tar} -C {target}"
-                                 f" && rm -f {tar}", timeout_sec=120)
+                                 f" && rm -f {tar}", timeout_sec=120, user="root")
         if result.return_code != 0:
             raise RuntimeError(f"Failed to extract upload archive into {target_dir!r}: "
                                f"{result.stderr or result.stdout}")
