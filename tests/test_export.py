@@ -17,7 +17,7 @@ from harbor.models.verifier.result import VerifierResult
 from harbor.viewer.server import create_app
 from typer.testing import CliRunner
 
-from legion import cli, export, redact
+from legion import cli, export, latency, redact
 from legion.redact import write_scrubbed
 
 RUN = "sweep-abc-cell-r0"
@@ -82,6 +82,13 @@ def run(tmp_path) -> Path:
     write(old / "harness/results" / f"{RUN}-agent-001-t1" / "artifacts/app/answer.txt", "2\n")
     write(old / "harness/sessions/2026-11-30_s1.jsonl", pi_session(HUB_TOKEN))
     write(old / "sessions/agent-001.jsonl", json.dumps({"customType": "loop_prompt"}) + "\n")
+    child = root / "agent" / "agent-001-helper-0001"  # spawned, no Trial kept: only its sessions
+    write(child / "harness/sessions/s.jsonl", "".join(json.dumps(e) + "\n" for e in [
+        {"type": "message", "timestamp": "2026-11-30T01:00:05.000Z", "message": {
+            "role": "assistant", "usage": {"input": 15000, "output": 50}, "content": []}}]))
+    write(child / "sessions/agent-001-helper-0001.jsonl", json.dumps({
+        "type": "custom", "customType": "session_started", "timestamp": "2026-11-30T01:00:04.000Z",
+        "data": {"parent": "agent-001"}}) + "\n")
     new = root / "agent" / "agent-002" / "harness/results" / f"{RUN}-agent-002-t1"
     config = trial_result(new, f"{RUN}-agent-002-t1", reward=0.0)
     masked = json.loads(config.model_dump_json())
@@ -154,6 +161,16 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     rows = [json.loads(line) for line in (out / "index.jsonl").read_text().splitlines()]
     assert [(r["agent"], r["reward"], r["answer"]) for r in rows] == [
         ("agent-001", 1.0, "2"), ("agent-002", 0.0, "3")]
+    # agent-001: one call (10/15000 + 5/50 s) and its 1 s tool. Its child (named so by
+    # legion's event log) starts from that 1.101 s and adds 1 + 1 s. agent-002 kept no sessions.
+    assert [(r["latency_s"], r["agent_latency_s"]) for r in rows] == [(3.101, 1.101), (3.101, None)]
+    derived = json.loads((job / "latency.json").read_text())
+    assert derived["agents"] == {"agent-001": 1.101, "agent-001-helper-0001": 3.101}
+    assert (derived["missing_sessions"], derived["board"]) == (["agent-002"], True)
+    records = [json.loads(line) for line in (job / "latency.jsonl").read_text().splitlines()]
+    heads = [r for r in records if "format" in r]  # every agent's, also the child without a Trial
+    assert [(h["agent"], h["format"]) for h in heads] == [
+        (a, latency.FORMAT) for a in derived["agents"]]
     scan(out)
 
 
@@ -213,6 +230,7 @@ def test_a_sweep_root_exports_every_attempt_and_harbor_view_loads_it(sweep, tmp_
     done = rows["team-4__p1__sweep-abc-c1-r0"]
     assert (done["answer"], done["steps"], done["reward"]) == ("42", 1, 1.0)  # multi-step
     assert rows["solo__p2__sweep-abc-c3-r0"]["trial"] is None  # preparing: an empty job
+    assert {(r["latency_s"], r["agent_latency_s"]) for r in rows.values()} == {(None, None)}
     stopped = JobResult.model_validate_json((out / "solo__p1__sweep-abc-c2-r0/result.json")
                                             .read_text()).stats
     assert (stopped.n_running_trials, stopped.n_errored_trials) == (1, 0)  # not an error
@@ -388,3 +406,236 @@ def test_a_board_too_large_to_scrub_is_left_out(run, tmp_path, monkeypatch):
     assert res.exit_code == 0, res.output
     assert not list(out.rglob("board.md")) and not list(out.rglob("board.jsonl"))
     scan(out)
+
+
+T0 = datetime(2026, 12, 1, tzinfo=UTC).timestamp()
+PI_GLOB = "*.jsonl"
+
+
+def at(t: float) -> str:
+    return datetime.fromtimestamp(T0 + t, UTC).isoformat()
+
+
+def jsonl(path: Path, entries: list) -> Path:
+    write(path, "".join((e if isinstance(e, str) else json.dumps(e)) + "\n" for e in entries))
+    return path
+
+
+def pi_entries(*steps) -> list[dict]:
+    """Pi session entries: ("call", t, prompt, output, [(id, command, result, end, ms)]),
+    ("compaction", t, prompt, output) and ("user", t, text)."""
+    out = []
+    for kind, t, *rest in steps:
+        if kind == "user":
+            out.append({"type": "message", "timestamp": at(t), "message": {
+                "role": "user", "content": [{"type": "text", "text": rest[0]}]}})
+        elif kind == "compaction":
+            out.append({"type": "compaction", "timestamp": at(t), "summary": "s",
+                        "usage": {"input": rest[0], "output": rest[1]}})
+        else:
+            prompt, output, tools = rest
+            out.append({"type": "message", "timestamp": at(t), "message": {
+                "role": "assistant", "usage": {"input": prompt // 2, "cacheRead": prompt - prompt // 2,
+                                               "output": output},
+                "content": [{"type": "toolCall", "id": i, "name": "bash",
+                             "arguments": {"command": c}} for i, c, *_ in tools]}})
+            out += [{"type": "message", "timestamp": at(end), "message": {
+                "role": "toolResult", "toolCallId": i, "durationMs": ms,
+                "content": [{"type": "text", "text": text}]}} for i, _, text, end, ms in tools]
+    return out
+
+
+def test_derived_latency_replays_the_five_rules(tmp_path):
+    """Rates 100 tok/s prefill, 10 tok/s decode. lead spawns worker; worker posts #7 and then
+    reports with spawn.prompt; lead hears of #7 in a loop prompt's notices and gets the report
+    as that prompt; peer reads #7 on the board. lead's clock is the run's."""
+    msg = {"id": 7, "channel_id": 1, "seq": 1, "sender": {"external_id": "worker"},
+           "thread_id": None, "created_at": T0 + 17, "body": "done"}
+    board = jsonl(tmp_path / "board.jsonl", [{"channel_id": 1, "message": msg}])
+    # the command run decides what a call is, not words in its arguments
+    report = ("legion-tool spawn.prompt --json '{\"agent\": \"lead\", \"text\": \"done; next:"
+              " legion-tool message_board.wait\"}'")
+    spawn = "legion-tool spawn.spawn --json '{\"prompt\": \"work, then message_board.wait\"}'"
+    sessions = {
+        "lead": pi_entries(
+            ("call", 10, 1000, 50, [  # 10 + 5 s; two concurrent tools: union [11, 15] = 4 s
+                ("a", "cat x", "x", 13, 2000),
+                ("b", spawn, '{"name": "worker", "created": true}', 15, 3000)]),
+            # idle 15..19 is free; the prompt carries the notice (worker at 17: 34.5 s) and the
+            # report (worker at 18.6: 40.6 s)
+            ("user", 19, ("done\n\nNew for you since your last round: worker mentioned you"
+                          " in thread 7. Read them if useful.")),
+            ("call", 20, 1200, 10, []),  # only the 200 new prompt tokens: 2 + 1 s
+            ("compaction", 30, 1100, 100),  # charged in full: 11 + 10 s
+            ("call", 31, 300, 0, [])),  # the rewritten context in full: 3 s
+        "worker": pi_entries(  # from lead's 19 s at the spawn
+            ("call", 16, 500, 100, [("c", "cat y", "y", 17, 500)]),  # 5 + 10 + 0.5 s
+            ("call", 18, 600, 50, [("r", report, "{}", 18.6, 100)])),  # 1 + 5 + 0.1 s
+        "peer": pi_entries(("call", 5, 100, 10, [  # 1 + 1 s, a 0.5 s read, a free wait
+            ("r", "legion-tool message_board.read", json.dumps({"messages": [msg]}), 18, 500),
+            ("w", "legion-tool message_board.wait", "{}", 50, 32000)])),
+    }
+    events = jsonl(tmp_path / "worker.events.jsonl", [  # legion's own log names the parent
+        {"type": "custom", "customType": "session_started", "timestamp": at(15.5),
+         "data": {"parent": "lead"}}])
+    summaries = [latency.summarize(name, "pi", jsonl(tmp_path / name / "s.jsonl", e).parent,
+                                   PI_GLOB) for name, e in sessions.items()]
+    summaries[1][0]["parent"] = latency.parent_of(events)
+    assert summaries[1][0] == {"format": latency.FORMAT, "agent": "worker", "harness": "pi",
+                               "parent": "lead", "skipped": 0}
+    derived = latency.derive(summaries, latency.Board(board), prefill_rate=100, decode_rate=10)
+    assert derived["agents"] == {"lead": 67.6, "peer": 34.5, "worker": 40.6}
+    assert (derived["latency_s"], derived["critical_agent"]) == (67.6, "lead")
+    # the summary is the whole input: read back from its file, it gives the same answer
+    again = [[json.loads(line) for line in latency.dumps(s).splitlines()] for s in summaries]
+    assert latency.derive(again, latency.Board(board), 100, 10) == derived
+
+
+def test_a_spawn_without_its_result_adds_the_parents_clock():
+    """No spawn result names the child, or the result comes after the child began: it starts at
+    its parent's clock just before its first event, so parent 10 s + child 15 s (c), and 10 s +
+    20 s while the spawn's 60 s command still ran (d). Rates must be positive, and the format
+    known."""
+    def head(agent, parent=None):
+        return {"format": latency.FORMAT, "agent": agent, "harness": "pi", "parent": parent,
+                "skipped": 0}
+    summaries = [[head("p"), {"type": "call", "ts": T0 + 1, "new": 0, "out": 500},
+                  {"type": "tool", "ts": T0 + 62, "start": T0 + 2},
+                  {"type": "spawned", "ts": T0 + 62, "child": "d"}],
+                 [head("c", "p"), {"type": "call", "ts": T0 + 5, "new": 0, "out": 750}],
+                 [head("d", "p"), {"type": "call", "ts": T0 + 41, "new": 0, "out": 1000}]]
+    assert latency.derive(summaries)["agents"] == {"c": 25.0, "d": 30.0, "p": 70.0}
+    with pytest.raises(ValueError):
+        latency.derive(summaries, decode_rate=0)
+    with pytest.raises(ValueError, match="format"):
+        latency.derive([[{**head("p"), "format": "legion-latency/2"}]])
+
+
+def test_codex_and_claude_code_sessions_map_to_the_summary(tmp_path):
+    """Codex: token_count per call (input includes cached), tools from call to output, a
+    compaction marker. Claude Code: a call split over two entries counted once, a resumed
+    session's repeated history ignored, a blocked board wait free, a Task subagent's calls
+    charged in their own context and its tools as the agent's (3..12 s), the Task tool's time
+    (3..14 s) not, and its prompt no prompt of the agent."""
+    def item(t, payload, kind="response_item"):
+        return {"timestamp": at(t), "type": kind, "payload": payload}
+
+    def count(t, total, prompt, output):
+        return item(t, {"type": "token_count", "info": {"total_token_usage": {"t": total},
+                        "last_token_usage": {"input_tokens": prompt, "cached_input_tokens": 1,
+                                             "output_tokens": output}}}, "event_msg")
+    jsonl(tmp_path / "codex/2026/12/01/rollout-1.jsonl", [
+        item(0, {"type": "message", "role": "user", "content": [{"type": "input_text",
+                                                                 "text": "Go."}]}),
+        item(1, {"type": "function_call", "call_id": "c1", "name": "shell",
+                 "arguments": '{"command": ["ls"]}'}),
+        count(1, 1, 400, 20), count(1.5, 1, 400, 20),  # a repeated count is no new call
+        item(3, {"type": "function_call_output", "call_id": "c1", "output": "a b"}),
+        item(4, {"type": "compacted", "message": "summary"}, "compacted"),
+        count(5, 2, 100, 5)])
+    summary = latency.summarize("a", "codex", tmp_path / "codex", "**/rollout-*.jsonl")
+    assert [(r["ts"] - T0, r["type"], r.get("new"), r.get("out"), r.get("start"))
+            for r in summary[1:]] == [
+        (0, "prompt", None, None, None), (1, "call", 400, 20, None),
+        (3, "tool", None, None, T0 + 1), (5, "call", 100, 5, None)]
+
+    usage = {"input_tokens": 3, "cache_read_input_tokens": 290, "cache_creation_input_tokens": 7}
+    history = [
+        {"type": "user", "timestamp": at(0), "message": {"role": "user", "content": "Go."}},
+        {"type": "assistant", "timestamp": at(2), "message": {
+            "id": "m1", "usage": usage | {"output_tokens": 1},
+            "content": [{"type": "tool_use", "id": "t1", "name": "Bash",
+                         "input": {"command": "legion-tool message_board.wait"}}]}},
+        {"type": "assistant", "timestamp": at(3), "message": {
+            "id": "m1", "usage": usage | {"output_tokens": 40},
+            "content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {}},
+                        {"type": "tool_use", "id": "t3", "name": "Task", "input": {}}]}},
+        {"type": "user", "timestamp": at(4), "isSidechain": True, "message": {
+            "role": "user", "content": "Find it."}},
+        {"type": "assistant", "timestamp": at(5), "isSidechain": True, "message": {
+            "id": "m9", "usage": usage | {"output_tokens": 9},
+            "content": [{"type": "tool_use", "id": "s1", "name": "Bash", "input": {}}]}},
+        {"type": "user", "timestamp": at(9), "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t2", "content": "x"},
+            {"type": "tool_result", "tool_use_id": "t1", "content": "{}"}]}},
+        {"type": "user", "timestamp": at(12), "isSidechain": True, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "s1", "content": "z"}]}},
+        {"type": "user", "timestamp": at(14), "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t3", "content": "y"}]}},
+        {"type": "system", "subtype": "compact_boundary", "timestamp": at(15)}]
+    root = tmp_path / "claude"
+    jsonl(root / "projects/-app/s1.jsonl", history)
+    jsonl(root / "projects/-app/s2.jsonl", history)  # a resumed session repeats it
+    summary = latency.summarize("b", "claude-code", root, "projects/**/*.jsonl")
+    assert [(r["ts"] - T0, r["type"], r.get("new"), r.get("out"), r.get("start"))
+            for r in summary[1:]] == [
+        (0, "prompt", None, None, None), (0, "prompt", None, None, None),
+        (3, "call", 300, 40, None), (5, "call", 300, 9, None), (12, "tool", None, None, T0 + 3)]
+
+
+def test_unreadable_lines_and_rows_are_skipped_and_counted(tmp_path):
+    """A bad timestamp, field or line in a session, and a bad board row, are skipped and counted:
+    the rest still counts."""
+    good = pi_entries(("call", 1, 15000, 50, [("a", "ls", "x", 2, 1000)]))  # 1 + 1 + 1 s
+    bad = ['{"type": "message", "timestamp": "nope", "message": {}}', "not json", "[1]",
+           {"type": "message", "timestamp": at(3), "message": {
+               "role": "assistant", "usage": {"input": "n/a", "output": 5}}},
+           {"type": "message", "timestamp": at(3), "message": {
+               "role": "toolResult", "toolCallId": "a", "durationMs": "x", "content": 5}},
+           {"type": "message", "timestamp": at(3), "message": ["a list"]}]
+    session = jsonl(tmp_path / "a" / "s.jsonl", good + bad)
+    board = jsonl(tmp_path / "board.jsonl", ["{", {"message": {"id": 1}}, {"no": "message"}])
+    summary = latency.summarize("a", "pi", session.parent, PI_GLOB)
+    assert summary[0]["skipped"] == len(bad)
+    index = latency.Board(board)
+    assert index.skipped == 3 and latency.derive([summary], index)["agents"] == {"a": 3.0}
+
+
+def test_a_large_run_summarizes_in_bounded_memory(tmp_path):
+    """30 MB of session: pass 1 keeps no text (a few MB at most); 1,000 notice prompts resolve
+    against a 10,000-message board; many agents go through a process pool, same summaries."""
+    import tracemalloc
+    text = "x" * 30_000
+    entries = []
+    for n in range(1000):
+        entries += pi_entries(("call", n, 1000 + n, 10, [(f"t{n}", "cat f", text, n + 0.5, 100)]),
+                              ("user", n + 0.7, ("go\n\nNew for you since your last round: "
+                                                f"b mentioned you in thread {n % 50}.")))
+    jsonl(tmp_path / "a" / "s.jsonl", entries)
+    board = jsonl(tmp_path / "board.jsonl", [
+        {"channel_id": 1, "message": {"id": i, "sender": {"external_id": "ab"[i % 2]},
+                                      "thread_id": i % 50, "created_at": T0 + i / 10}}
+        for i in range(1, 10_001)])
+    tracemalloc.start()
+    summary = latency.summarize("a", "pi", tmp_path / "a", PI_GLOB)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    b = [{**summary[0], "agent": "b"}, {"type": "call", "ts": T0 + 500, "new": 0, "out": 50_000}]
+    derived = latency.derive([summary, b], latency.Board(board))
+    assert peak < 20_000_000
+    assert derived["agents"]["a"] > derived["agents"]["b"] == 1000  # a caught up with b's posts
+    jobs = [(f"a{n}", "pi", tmp_path / "a", PI_GLOB) for n in range(latency.POOL_MIN)]
+    assert [s[1:] for s in latency.summarize_all(jobs)] == [summary[1:]] * latency.POOL_MIN
+
+
+def test_an_unreadable_session_or_board_never_stops_the_export(run, tmp_path, monkeypatch):
+    with (run / "agent/agent-001/harness/sessions/2026-11-30_s1.jsonl").open("a") as f:
+        f.write('not json\n{"type": "message", "timestamp": "nope"}\n')
+    with (run / "_workers/w0/resources/message_board/board.jsonl").open("a") as f:
+        f.write("{\n")
+    out = tmp_path / "out"
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+    derived = json.loads((out / RUN / "latency.json").read_text())
+    assert derived["latency_s"] == 3.101 and derived["skipped"] == {
+        "agent-001": 2, "board.jsonl": 1}
+
+    def broken(*args):
+        raise OSError("disk gone")
+    monkeypatch.setattr(latency, "derive", broken)  # any other failure: no latency, still a job
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--out", str(tmp_path / "o3")])
+    assert res.exit_code == 0, res.output
+    assert json.loads((tmp_path / "o3" / RUN / "latency.json").read_text()) == {
+        "latency_s": None, "error": "OSError: disk gone"}
+    rows = [json.loads(line) for line in (tmp_path / "o3/index.jsonl").read_text().splitlines()]
+    assert {r["latency_s"] for r in rows} == {None}

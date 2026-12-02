@@ -48,16 +48,101 @@ files and the board export are then only in the Slurm run directory: export the 
   prompts.md    the team text, the loop, final and resume prompts (the run's compiled spec)
   events.jsonl  Legion's own log of the agent: loop prompts, turns, tokens
   board.md      the message board as one timeline; board.jsonl, channels.json as exported
+<out>/<job>/latency.json                     the run's derived latency (below)
+<out>/<job>/latency.jsonl                    every agent's latency summary (below), one after
+                                              another, also a spawned agent's without a Trial
 <out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
-                                              exception_type, steps; an empty job's row has
-                                              trial: null
+                                              exception_type, steps, latency_s, agent_latency_s
+                                              (null without sessions; seconds at the rates);
+                                              an empty job's row has trial: null
 ```
 
 The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
 because the file also holds the agents' tokens.
+
+## Derived latency
+
+A run's wall-clock time depends on serving load (queueing, batching, a slow lane), so the export
+also gives a derived latency: each agent's raw harness sessions (`harness/sessions`) replayed under
+the five rules of Appendix C.2 of the Avalon-M1 report (https://www.gr.inc/avalonm1.pdf), which
+follows the Claude Opus 5.5 system card. It is time at reference serving speeds, not wall clock:
+it can exceed the run's real duration (a fast endpoint) or fall short of it (a slow one).
+
+`latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
+`critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
+sessions), `board` (false: the board export is missing, so no message counted) and `skipped`
+(per agent, and `board.jsonl`, the lines or fields that could not be read). With missing
+sessions or no board, `latency_s` is a lower bound. If the computation fails, `latency.json`
+holds `latency_s: null` and the `error`, and the export goes on. Each index row has the run's
+`latency_s` and its agent's clock, `agent_latency_s`.
+
+1. **Model calls.** Each agent has its own clock. A call adds `n_in / prefill_rate + n_out /
+   decode_rate`: `n_out` is its output tokens, reasoning included; `n_in` the prompt tokens new
+   to the context, its prompt (cached tokens included) minus the previous call's in the same
+   session file. The whole prompt is charged on a session file's first call, after a
+   compaction, or when the prompt shrank. A Pi compaction is a call: its prompt in full and its
+   output.
+2. **Tools.** A tool adds its measured execution time; tools that overlap (a harness running
+   read-only tools concurrently) add the union of their intervals, not the sum.
+3. **Waiting is free.** Only calls and tools add time: idle time between turns adds nothing,
+   nor does a `message_board.wait` call (a blocked wait for messages).
+4. **Messages.** A spawned agent starts at its parent's clock at the spawn. An agent moves its
+   clock to the sender's clock at the send, if that is later than its own, when it is shown a
+   board message (the board export gives its sender and `created_at`) or gets a `spawn.prompt`
+   (a child's report to its parent, or a parent's prompt to a child).
+5. **Latency.** The run's is the largest clock over its agents.
+
+The rates are the report's 15,000 (prefill) and 50 (decode) tokens per second. Each agent's
+summary in `<job>/latency.jsonl` counts tokens, so `legion.latency.derive` re-rates a run.
+
+What each harness records, and what is approximated:
+
+| | Pi | Codex | Claude Code |
+|---|---|---|---|
+| calls | each assistant message's `usage` | each `token_count` (`last_token_usage`) | each assistant `message.id`'s `usage` |
+| compaction | `compaction` records with their `usage`: charged | a `compacted` marker: the next prompt is charged in full; the summary call has no usage, so it is not charged | a `compact_boundary` marker: as Codex |
+| tool time | `durationMs`: exact | call item to output item (record times) | `tool_use` entry to `tool_result` entry (record times) |
+
+- The previous call's output counts as new prompt tokens of the next call (at the prefill rate,
+  about 0.3 % of its decode time).
+- Rule 2 uses the measured intervals, so read-only tools that a harness ran one after another
+  count in full.
+- Rule 3: a wait the agent writes itself (`sleep`, a polling loop) counts as tool time.
+- Rule 4: a board message counts as shown when its id is in a tool result (msgboard's JSON or a
+  compact `#id sender` line), or when a loop or wake prompt's notices name it. A notice names
+  senders and threads, not messages, so it counts each named sender's newest message in the
+  thread created before the prompt. A `spawn.prompt` arrives as the target's next prompt after
+  the call returned. The sender's clock is read at the send, by wall time, so clock skew
+  between the board and the workers shifts it slightly. A spawn happens when the parent's
+  `spawn.spawn` result names the child, or just before the child's first event when that is
+  earlier (or no result names it); the parent
+  comes from the child's `session_started` event. `legion prompt --children` is the operator's,
+  not an agent's, so it moves no clock.
+- A Claude Code Task subagent's calls (its sidechain) are charged as calls of their own context
+  on the agent's clock, one after another even when several ran at once, and its tools count as
+  the agent's tools (in the union); the Task tool's own wall time is not counted, as it holds
+  the subagent's calls at real speed.
+- A tool call is classified by the first `legion-tool NAME` its command runs: words in its
+  arguments (a report that mentions `message_board.wait`) do not change it.
+
+**How it is computed.** Pass 1 reads each agent's session files line by line (a process pool for
+many agents, at most as many as its CPU quota allows and 16) into a summary that keeps no text,
+written one after another to `<job>/latency.jsonl` (each starts with its header line). Pass 2 indexes the board once and replays the summaries in
+wall-clock order at the given rates. The summary format, `legion-latency/1`, one JSON object
+per line, times in epoch seconds and tokens (not seconds); pass 2 refuses another format:
+
+| line | fields |
+|---|---|
+| header (first) | `format`, `agent`, `harness`, `parent`, `skipped` |
+| `call` | `ts` (the call ended), `new` (new prompt tokens), `out` (output tokens) |
+| `tool` | `start`, `ts`: tools ran then (disjoint; waits left out) |
+| `prompt` | `ts`, `notice` (the notice line, if any) |
+| `seen` | `ts`, `ids` (board messages in msgboard's serialization), `refs` (`[id, sender]` from compact lines) |
+| `spawned` | `ts`, `child`: a `spawn.spawn` result named it |
+| `sent` | `ts`, `to`: a `spawn.prompt` to that agent returned |
 
 ## Secrets
 

@@ -331,7 +331,8 @@ def export_(
 ) -> None:
     """Write finished runs as a Harbor jobs folder that `harbor view` shows (docs/export.md):
     one job per run, one trial per agent Trial with its result, ATIF trajectory, verifier files
-    and artifacts, Legion's prompts, events and board under artifacts/legion/, and index.jsonl.
+    and artifacts, Legion's prompts, events and board under artifacts/legion/, each run's
+    derived latency (latency.json), and index.jsonl.
     Secret values and token shapes are replaced in every file. Offline unless it reads a
     bucket or pushes."""
     from legion import export  # Harbor's models and converter: only this command needs them
