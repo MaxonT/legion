@@ -9,3 +9,5 @@ dist/
 *.sqlite
 experiments/**/out/
 .legion/
+# rootless podman state a test run can leave in the working directory
+libpod/

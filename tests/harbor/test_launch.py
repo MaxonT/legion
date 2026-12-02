@@ -6,12 +6,16 @@ from pathlib import Path
 import pytest
 from harbor.models.task.id import GitTaskId
 from harbor.models.trial.result import AgentInfo, TrialResult
+from harbor.utils.env import is_bool_env_value
+from harbor.utils.redaction import scrub_file_text
 from msgboard.client import Client
 
 from legion.harbor import launch
 from legion.harbor.config import AgentSettings, Config
 from legion.harbor.sources import ResolvedTask
 from legion.harbor.spec import Spec
+from legion.models import NO_KEY, Inference
+from legion.redact import scrub
 
 EXAMPLES = Path(__file__).parent / "examples"
 
@@ -94,6 +98,31 @@ def test_api_format_reaches_native_pi(monkeypatch, tmp_path, api_format, url, pi
         config = launch.build_trial_config(
             spec, resolved, tmp_path, "agent-001", "instructions", spec.api_key())
         assert config.agent.model_api_format == api_format
+
+
+def test_keyless_endpoint_gets_a_placeholder_key_that_matches_no_ordinary_text(tmp_path):
+    """Pi refuses a blank key, and Harbor scrubs the key's value from every Trial file: a server
+    with no key gets a non-empty placeholder that no ordinary text or JSON contains."""
+    spec = Config.load(EXAMPLES / "pi-hf.yaml")
+    spec.inference = Inference(urls=["http://model:8000/v1"], api_key_env=None,
+                               api_format="openai_chat_completions", preflight=False)
+    key = spec.api_key()
+    assert key == NO_KEY and key.strip() and not is_bool_env_value(key)
+    spec.check_model_connection(key)
+    resolved = ResolvedTask(
+        GitTaskId(git_url=spec.task.repo, git_commit_id=spec.task.revision,
+                  path=Path("tasks") / spec.task.selector),
+        spec.task.revision,
+        "test",
+    )
+    agent = launch.build_trial_config(spec, resolved, tmp_path, "agent-001", "instructions",
+                                      key).agent
+    assert agent.model_api_key_name == "LEGION_INFERENCE_KEY" and agent.env[
+        "LEGION_INFERENCE_KEY"] == key
+    # Harbor's and legion's scrubbers leave ordinary words and JSON alone
+    text = '{"note": "None or none", "path": "\\none_minus", "ok": [true, false, null, 0, 1]}\n'
+    assert scrub_file_text(tmp_path / "out.json", text, [key]) == text
+    assert scrub(text.encode(), [key]) == text.encode()
 
 
 @pytest.fixture

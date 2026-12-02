@@ -632,7 +632,7 @@ async def test_pi_reaches_this_machine_through_podman(fakes, tmp_path):
     agent = fakes.trials[0].config.agent
     assert agent.base_url == pi_models(fakes)["baseUrl"] == "http://host.containers.internal:8000/v1"
     assert agent.extra_allowed_hosts == ["host.containers.internal"]
-    assert agent.env["LEGION_INFERENCE_KEY"] == "none" and agent.model_api_key_name == "LEGION_INFERENCE_KEY"
+    assert agent.env["LEGION_INFERENCE_KEY"] == "legion-no-key" and agent.model_api_key_name == "LEGION_INFERENCE_KEY"
     assert pi_models(fakes)["models"] == [
         {"id": "moonshotai/Kimi-K2.5", "contextWindow": 32768, "maxTokens": 28672}]
     await a.stop()

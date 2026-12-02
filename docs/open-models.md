@@ -163,7 +163,9 @@ model family; `qwen3_coder` for Qwen3.5 and Qwen3.8).
   - HF Sandboxes and HF Jobs workers cannot reach your machine or a private network: the spec
     compiler refuses `localhost` and private addresses there. Serve the model at a public URL.
     Under `compute: slurm`, `localhost` would be each worker's own node and is refused too.
-- **Keys.** A server without a key needs no `api_key_env`; Pi then gets a placeholder key.
+- **Keys.** A server without a key needs no `api_key_env`; Pi then gets the placeholder key
+  `legion-no-key`, since it refuses to run without a key and a server without one ignores it.
+  Like any key, it is redacted from the Trial's files, where it matches nothing else.
 - **A server that moves.** When a server restarts on another node, update `urls` and run
   `legion update`. A change to a running type's block (anything but `max_working`) restarts the
   type's workers: they drain (in-flight turns finish), and their agents resume on new workers,
