@@ -18,7 +18,11 @@ import uuid
 from harbor.environments import e2b, hf_sandbox
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.podman import PodmanEnvironment
-from harbor.environments.tar_transfer import pack_dir_to_bytes
+from harbor.environments.tar_transfer import (
+    extract_dir_from_bytes,
+    pack_dir_to_bytes,
+    remote_pack_command,
+)
 from harbor.utils.env import is_sensitive_env_key
 
 from legion.secrets_file import secret_env
@@ -322,6 +326,19 @@ class E2B(e2b.E2BEnvironment):
             if force_build or not await self._does_template_exist():
                 await self._create_template()
         await super().start(force_build=False)
+
+    async def download_dir(self, source_dir: str, target_dir) -> None:
+        """Harbor 0.25.0 hf-sandbox's: packed with tar as the exec user (in the agent's phase,
+        the agent). Harbor 0.25.0's E2B lists and reads through the files API, which follows a
+        symlinked source dir past the files' permissions."""
+        remote_tar = f"/tmp/.hb-download-{uuid.uuid4().hex[:8]}.tar.gz"
+        result = await self.exec(remote_pack_command(source_dir, remote_tar), timeout_sec=120)
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to create download archive for {source_dir!r}: "
+                               f"{result.stderr or result.stdout}")
+        data = await self._sandbox.files.read(remote_tar, format="bytes")
+        await asyncio.to_thread(extract_dir_from_bytes, data, target_dir)
+        await self.exec(f"rm -f {shlex.quote(remote_tar)}", timeout_sec=30)
 
 
 ENGINES = {"docker": Docker, "podman": Podman}  # backend -> the class, on a local engine

@@ -438,8 +438,10 @@ class TurnServer:
         mounted (sessions every SYNC s), then the sessions to the channel's home."""
         local = self.logs_dir / self.SESSIONS
         if not environment.is_path_mounted(self.environment_logs_dir, self.logs_dir):
-            remote = self.environment_logs_dir / self.OUTPUT
-            await environment.download_file(remote.as_posix(), output)
+            # read as the agent: the files API follows a symlink it planted past the permissions
+            remote = (self.environment_logs_dir / self.OUTPUT).as_posix()
+            result = await self.exec_as_agent(environment, f"cat {shlex.quote(remote)}")
+            output.write_text(result.stdout or "")
             if time.monotonic() - self._synced >= SYNC:
                 await environment.download_dir(
                     (self.environment_logs_dir / self.SESSIONS).as_posix(), local

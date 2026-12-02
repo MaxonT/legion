@@ -126,9 +126,6 @@ class FakeEnv:
     def _remote(self, path):
         return self.logs_dir / Path(path).relative_to("/logs/agent")
 
-    async def download_file(self, source, target):
-        shutil.copy2(self._remote(source), target)
-
     async def download_dir(self, source, target):
         shutil.copytree(self._remote(source), target, dirs_exist_ok=True)
 
@@ -148,6 +145,10 @@ class FakeEnv:
             for gate in f.gates.values():
                 gate.set()
             return ExecResult(return_code=0)
+        if read := re.fullmatch(r"set -o pipefail; cat (/logs/agent/\S+)", command):  # output
+            path = self._remote(read[1])
+            return (ExecResult(return_code=0, stdout=path.read_text()) if path.exists()
+                    else ExecResult(return_code=1, stderr="No such file or directory"))
         if cleared := re.search(r"rm -f (/logs/agent/\S+)", command):  # the last call's output
             self._remote(cleared[1]).unlink(missing_ok=True)
         if "CODEX_RUNTIME_ID" in command:  # Codex asks the agent's uid and gid
@@ -1088,6 +1089,9 @@ async def test_stop_pulls_unmounted_sessions_for_the_next_push(fakes, tmp_path):
     assert lines(a) == 1  # the second turn's session is not downloaded yet (SYNC)
     await a.stop()
     assert lines(a) == 2 and a.alive()
+    # unmounted: the output is read as the agent's user (not root, not the files API)
+    assert any(c.endswith("cat /logs/agent/pi.txt") for c in fakes.execs)
+    assert not any("cat " in c for c in fakes.root)
 
 
 async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path):

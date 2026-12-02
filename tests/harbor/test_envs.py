@@ -139,6 +139,34 @@ async def test_e2b_trials_of_one_task_build_its_template_once(monkeypatch, tmp_p
     assert len(builds) == 1
 
 
+async def test_e2b_downloads_a_dir_as_the_exec_user(monkeypatch, tmp_path):
+    """Packed with tar as the agent (in its phase): never listed and read through the files
+    API, which follows a symlinked dir past the files' permissions."""
+    calls, reads = [], []
+
+    async def exec(self, command, timeout_sec=None, user=None, **kw):
+        calls.append((command.split()[0], self._resolve_user(user)))
+        return ExecResult(stdout="", stderr="", return_code=0)
+
+    async def read(path, format):
+        reads.append(path)
+        return b""
+
+    monkeypatch.setattr(e2b.E2BEnvironment, "exec", exec)
+    monkeypatch.setattr(envs, "extract_dir_from_bytes", lambda *a: None)
+    (tmp_path / "environment").mkdir()
+    env = EnvironmentFactory.create_environment_from_config(
+        TrialEnvironmentConfig(type="e2b", import_path=ENVIRONMENTS["e2b"]),
+        environment_dir=tmp_path / "environment", environment_name="t", session_id="s",
+        trial_paths=TrialPaths(tmp_path / "trial"),
+        task_env_config=EnvironmentConfig(docker_image="python:3.12"))
+    env._sandbox = SimpleNamespace(files=SimpleNamespace(read=read))
+    with env.with_default_user("ant"):
+        await env.download_dir("/logs/agent/pi/sessions", tmp_path / "down")
+    assert calls == [("tar", "ant"), ("rm", "ant")]
+    assert [r.startswith("/tmp/.hb-download-") for r in reads] == [True]
+
+
 async def _done():
     return None
 
@@ -150,8 +178,8 @@ def test_the_copied_start_matches_the_pinned_harbor():
     `[verifier.env]` and resolving it through harbor.verifier.verifier.resolve_env_vars (which it
     makes a no-op inside its verify) as 0.25.0 does, and on its factory dropping
     `skip_tests_upload`. HFSandbox.exec relies on Harbor's ignoring `user` (and
-    HFSandbox.upload_dir is Harbor's, copied). legion.harbor.podman_compose patches
-    podman-compose 1.5's rec_subs."""
+    HFSandbox.upload_dir is Harbor's, copied; E2B.download_dir is hf-sandbox's).
+    legion.harbor.podman_compose patches podman-compose 1.5's rec_subs."""
     assert importlib.metadata.version("harbor") == "0.25.0"
     assert importlib.metadata.version("podman-compose") == "1.5.0"
 
