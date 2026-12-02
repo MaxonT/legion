@@ -798,15 +798,26 @@ def run_latency(found: dict[str, Agent], harnesses: dict[str, str], board: Path 
         parents[agent.name] = latency.parent_of(events) if events else None
     if not jobs:
         return None
-    summaries = latency.summarize_all(jobs)
-    for summary in summaries:
-        summary[0]["parent"] = parents[summary[0]["agent"]]
-    index = latency.Board(board)
-    derived = latency.derive(summaries, index)
-    skipped = {s[0]["agent"]: s[0]["skipped"] for s in summaries if s[0]["skipped"]}
+    index, heads = latency.Board(board), []
+    part = job / "latency.jsonl.part"  # each summary scrubbed as it streams by
+
+    def summaries(f):
+        for summary in latency.summarize_all(jobs):
+            summary[0]["parent"] = parents[summary[0]["agent"]]
+            f.write(secrets.clean(latency.dumps(summary).encode()))  # whole lines: no secret spans two
+            heads.append(summary[0])
+            yield summary
+    try:
+        job.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW  # as put(): never a link
+        with os.fdopen(os.open(part, flags, 0o644), "wb") as f:
+            derived = latency.derive(summaries(f), index)
+        part.replace(job / "latency.jsonl")
+    finally:
+        part.unlink(missing_ok=True)
+    skipped = {h["agent"]: h["skipped"] for h in heads if h["skipped"]}
     if index.skipped:
         skipped["board.jsonl"] = index.skipped
-    put(job / "latency.jsonl", "".join(map(latency.dumps, summaries)), secrets)
     # a lower bound when agents or the board are missing
     return derived | {"missing_sessions": sorted(missing), "board": board is not None,
                       "skipped": skipped}
