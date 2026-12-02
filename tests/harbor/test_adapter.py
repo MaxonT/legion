@@ -145,7 +145,7 @@ class FakeEnv:
             for gate in f.gates.values():
                 gate.set()
             return ExecResult(return_code=0)
-        if read := re.fullmatch(r"set -o pipefail; cat (/logs/agent/\S+)", command):  # output
+        if read := re.fullmatch(r"set -o pipefail; head -c \d+ (/logs/agent/\S+)", command):
             path = self._remote(read[1])
             return (ExecResult(return_code=0, stdout=path.read_text()) if path.exists()
                     else ExecResult(return_code=1, stderr="No such file or directory"))
@@ -1089,9 +1089,9 @@ async def test_stop_pulls_unmounted_sessions_for_the_next_push(fakes, tmp_path):
     assert lines(a) == 1  # the second turn's session is not downloaded yet (SYNC)
     await a.stop()
     assert lines(a) == 2 and a.alive()
-    # unmounted: the output is read as the agent's user (not root, not the files API)
-    assert any(c.endswith("cat /logs/agent/pi.txt") for c in fakes.execs)
-    assert not any("cat " in c for c in fakes.root)
+    # unmounted: the output is read as the agent's user (not root, not the files API), capped
+    assert any(c.endswith(f"head -c {64 << 20} /logs/agent/pi.txt") for c in fakes.execs)
+    assert not any("head -c" in c for c in fakes.root)
 
 
 async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path):

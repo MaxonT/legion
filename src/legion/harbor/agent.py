@@ -56,6 +56,7 @@ from .results import safe_error
 
 PROBE = 60  # seconds between idle probes (`exec true`); also hf-sandbox activity
 MAX_ERRORS = 3  # failed turns in a row before the Trial ends
+OUTPUT_CAP = 64 << 20  # bytes of a turn's output file read back (hf-sandbox's output cap)
 SYNC = 600  # seconds between session downloads when /logs/agent is not mounted (hf-sandbox)
 PULL_WAIT = 15  # seconds pull_sessions() may take
 STOP_GRACE = 30  # seconds stop() waits for a killed turn to report
@@ -438,10 +439,12 @@ class TurnServer:
         mounted (sessions every SYNC s), then the sessions to the channel's home."""
         local = self.logs_dir / self.SESSIONS
         if not environment.is_path_mounted(self.environment_logs_dir, self.logs_dir):
-            # read as the agent: the files API follows a symlink it planted past the permissions
+            # read as the agent (the files API follows a symlink it planted past the
+            # permissions), capped and time-boxed: it may point at /dev/zero or a FIFO
             remote = (self.environment_logs_dir / self.OUTPUT).as_posix()
-            result = await self.exec_as_agent(environment, f"cat {shlex.quote(remote)}")
-            output.write_text(result.stdout or "")
+            result = await self.exec_as_agent(
+                environment, f"head -c {OUTPUT_CAP} {shlex.quote(remote)}", timeout_sec=60)
+            output.write_text(result.stdout or "", encoding="utf-8")
             if time.monotonic() - self._synced >= SYNC:
                 await environment.download_dir(
                     (self.environment_logs_dir / self.SESSIONS).as_posix(), local
