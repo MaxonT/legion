@@ -8,6 +8,7 @@ so is the worker's pull of Harbor's egress probe image (legion.harbor.envs._engi
 import asyncio
 import json
 import math
+import os
 import re
 import shlex
 import shutil
@@ -1091,7 +1092,7 @@ async def test_stop_pulls_unmounted_sessions_for_the_next_push(fakes, tmp_path):
     assert lines(a) == 2 and a.alive()
 
 
-async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path):
+async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path, monkeypatch):
     a = adapter(tmp_path)
     _, events = await start(a)
     await a.send("a")
@@ -1112,6 +1113,13 @@ async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path):
     assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
     (tmp_path / "outside").mkdir()
     (tmp_path / "outside" / "x.jsonl").write_text("SECRET=dummy\n")
+    monkeypatch.setattr(legion_agent, "SESSION_CAP", 1 << 20)  # nor a file over the cap,
+    (sessions / "big.jsonl").write_bytes(b"{}\n" * (1 << 19))
+    with (sessions / "sparse.jsonl").open("wb") as sparse:  # a sparse one under it (no disk),
+        sparse.truncate(512 << 10)
+    os.mkfifo(sessions / "fifo.jsonl")  # or a FIFO
+    a.trial.agent.keep_sessions()
+    assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
     shutil.rmtree(sessions)  # and a link in place of the sessions dir itself
     sessions.symlink_to(tmp_path / "outside")
     a.trial.agent.keep_sessions()
@@ -1909,17 +1917,35 @@ PI_SESSION = [
             "content": [{"type": "text", "text": "two"}]}], 1)]]
 
 
-def test_a_trials_own_turns_are_not_copied_context(tmp_path):
+def test_a_trials_own_turns_are_not_copied_context(tmp_path, monkeypatch):
     """Harbor's Pi resets its session baseline on every `--continue` turn: without the Trial's
     own baseline (TurnServer._trial_usage_start), every turn but the last would be marked as
     copied context in agent/trajectory.json, and its output tokens left out."""
-    sessions = tmp_path / "pi" / "sessions"
+    logs = tmp_path / "agent"
+    sessions = logs / "pi" / "sessions"
     sessions.mkdir(parents=True)
     (sessions / "s.jsonl").write_text("".join(json.dumps(e) + "\n" for e in PI_SESSION))
-    pi = LegionPi(logs_dir=tmp_path, model_name="m")
+    # planted by the agent: a newer session linked to a host file, trajectory.json linked to one
+    (tmp_path / "other.jsonl").write_text("".join(json.dumps(e) + "\n" for e in PI_SESSION[:2]))
+    (sessions / "z.jsonl").symlink_to(tmp_path / "other.jsonl")
+    (tmp_path / "host.json").write_text("{}")
+    (logs / "trajectory.json").symlink_to(tmp_path / "host.json")
+    pi = LegionPi(logs_dir=logs, model_name="m")
     pi._session_usage_start = {"s.jsonl": 3}  # Harbor's, after the second turn's resume
     pi._trial_usage_start = {}  # a fresh Trial: nothing before its first turn
-    pi.populate_context_post_run(AgentContext())
-    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    context = AgentContext()
+    pi.populate_context_post_run(context)
+    trajectory = json.loads((logs / "trajectory.json").read_text())
     assert not any(step.get("is_copied_context") for step in trajectory["steps"])
     assert trajectory["final_metrics"]["total_completion_tokens"] == 107
+    assert (tmp_path / "host.json").read_text() == "{}" and context.model_usage
+    assert pi.logs_dir == logs and sorted(p.name for p in tmp_path.iterdir()) == [
+        "agent", "host.json", "other.jsonl"]  # the private copy is gone
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(legion_agent, "open_agent_file", full)  # a full disk: no trajectory,
+    context = AgentContext()
+    pi.populate_context_post_run(context)  # and the Trial goes on
+    assert context.model_usage == {} and pi.logs_dir == logs  # {}: Harbor reads none either
