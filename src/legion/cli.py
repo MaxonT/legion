@@ -52,7 +52,7 @@ def _main(ctx: typer.Context, run: str = typer.Option(
         help="Run every command against RUN_DIR (`legion init`): its cluster.env and run.env as "
              "the first --env files, its controller (hosts/controller.host) and token. Also LEGION_RUN_DIR, which "
              "an exported LEGION_URL beats; --run beats LEGION_URL.")) -> None:
-    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "export", "sweep", "world") else [
+    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "export", "sweep", "world", "ladder") else [
         Client.for_run(run, need_host=ctx.invoked_subcommand not in ("launch", "serve"))]
 
 
@@ -308,6 +308,74 @@ def results_(
             typer.echo(json.dumps(loaded, indent=2))
     except (OSError, ValueError) as e:
         _fail([str(e)])
+
+
+@app.command(name="ladder")
+def ladder_(
+    team: Annotated[list[Path], typer.Option("--team", metavar="PATH", help="Team export indexes, jobs, or runs; repeat for each path.")],
+    solo: Annotated[list[Path], typer.Option("--solo", metavar="PATH", help="Solo export indexes, jobs, or runs; repeat for each path.")],
+    serial: Annotated[list[Path] | None, typer.Option("--serial", metavar="PATH", help="Sequential solo runs; repeat for each path.")] = None,
+    size: int = typer.Option(4, "--size", metavar="N", help="Vote@N sample size."),
+    seed: int = typer.Option(0, "--seed", help="Monte Carlo and bootstrap seed."),
+    threshold: float = typer.Option(1.0, "--threshold", help="Minimum reward for correctness."),
+    json_output: bool = typer.Option(False, "--json", help="Print structured JSON."),
+) -> None:
+    """Compare teams with equal-budget solo voting and latency (docs/ladder.md). Offline: no controller."""
+    from legion import ladder  # Only this offline command needs the export and scoring stack.
+
+    try:
+        data = ladder.score(ladder.load_paths(team, threshold=threshold), ladder.load_paths(solo, threshold=threshold),
+                            ladder.load_paths(serial, threshold=threshold) if serial is not None else None, size=size, seed=seed, threshold=threshold)
+        encoded = json.dumps(data, indent=2, allow_nan=False)
+    except (OSError, ValueError) as e:
+        _fail([str(e)])
+    if json_output:
+        typer.echo(encoded)
+    else:
+        typer.echo(f"{data['tasks']} matched tasks; n_B={data['axes']['output']['n_B']:.3f}; level {data['level']}")
+        _table([[name, f"{data[key]:.4f}" if data[key] is not None else "insufficient pool"] for name, key in
+                (("Team", "team"), ("V(1)", "v1"), (f"Vote@{size}", "vote_N"),
+                 ("Vote@n_B", "vote_n_B"), ("Pass@n_B", "pass_n_B"))], ["measure", "accuracy"])
+        for name, value in data['latency'].items():
+            if value is not None:
+                typer.echo(f"{name}: mean={value['mean']:.3f}s median={value['median']:.3f}s")
+        def number(value: float | None) -> str:
+            return f"{value:.4f}" if value is not None else "-"
+
+        def seconds(value: float | None) -> str:
+            return f"{value:.3f}s" if value is not None else "-"
+
+        def interval(value: list[float] | None) -> str:
+            return f"[{number(value[0])}, {number(value[1])}]" if value is not None else "-"
+
+        for axis, values in data['axes'].items():
+            typer.echo(f"{axis}: c1={number(values['c1'])} n_B={number(values['n_B'])}")
+            if values['missing_team_tasks']:
+                typer.echo(f"  missing team telemetry: {', '.join(values['missing_team_tasks'])}")
+            if values['missing_solo_rollouts']:
+                typer.echo(f"  missing solo rollouts: {values['missing_solo_rollouts']}")
+        for name, test in data['tests'].items():
+            typer.echo(f"{name}: delta={number(test['delta'])} p={number(test['p_one_sided'])} "
+                       f"CI95={interval(test['ci95'])}")
+        if 'serial' in data:
+            serial_data = data['serial']
+            if serial_data['tasks']:
+                delta = serial_data['accuracy_delta_vs_team']
+                typer.echo(f"serial: tasks={serial_data['tasks']} accuracy={number(serial_data['accuracy'])} "
+                           f"output tokens={number(serial_data['output_tokens_mean'])} "
+                           f"latency mean={seconds(serial_data['latency_mean'])} "
+                           f"median={seconds(serial_data['latency_median'])} "
+                           f"speedup={number(serial_data['latency_speedup'])}")
+                typer.echo(f"  delta vs team={number(delta['delta'])} p={number(delta['p_one_sided'])} "
+                           f"CI95={interval(delta['ci95'])}")
+            else:
+                typer.echo(f"serial: {serial_data['status']}")
+        for arm in ('team', 'solo'):
+            missing = data[f'unmatched_{arm}_tasks']
+            if missing:
+                typer.echo(f"unmatched {arm} tasks: {', '.join(missing)}")
+        if not data['level_2_gradable']:
+            typer.echo("Levels 2 and 3 are not gradable: n_B exceeds at least one solo pool.")
 
 
 @app.command(name="export")
