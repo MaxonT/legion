@@ -43,6 +43,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
+from legion import token_accounting as accounting
 from legion.harbor.results import safe_error
 from legion.specrender import read_env_file
 
@@ -110,6 +111,7 @@ class TrialResult(BaseModel):
     result_path: Path
     result_sha256: str | None = None  # None: no result.json
     verifier_dir: Path | None = None
+    tokens: accounting.TokenSummary | None = None
 
 
 class Incarnation(BaseModel):
@@ -163,6 +165,7 @@ class AgentResult(BaseModel):
     outcome: Outcome
     reward: float | None = None  # its latest Trial's, when that Trial completed
     trials: list[TrialResult] = Field(default_factory=list)
+    tokens: accounting.TokenSummary | None = None
 
 
 class RunResult(BaseModel):
@@ -187,6 +190,7 @@ class RunResult(BaseModel):
     task: dict[str, Any] = Field(default_factory=dict)  # the spec's `task` (repo, revision, selector)
     planned_agents: int | None = None  # None: not known (spawned agents)
     agents: list[AgentResult] = Field(default_factory=list)
+    tokens: accounting.TokenSummary | None = None
     workers: list[WorkerResult] = Field(default_factory=list)
     exports: list[ResourceExport] = Field(default_factory=list)
 
@@ -244,6 +248,7 @@ def _trial(root: Path, path: Path) -> TrialResult:
                       verifier_dir=verifier.relative_to(root) if verifier.is_dir() else None)
     if not isinstance(doc, dict):
         return out
+    out.tokens = accounting.harbor(doc)
     out.result_sha256 = hashlib.sha256(result.read_bytes()).hexdigest()
     out.started_at, out.finished_at = _time(doc.get("started_at")), _time(doc.get("finished_at"))
     out.task = doc["task_name"] if isinstance(doc.get("task_name"), str) and doc["task_name"] else None
@@ -316,7 +321,8 @@ def _agent(name: str, trials: list[TrialResult], workers: list[WorkerResult]) ->
     last = trials[-1] if trials else None
     return AgentResult(name=name, workers=[w.id for w in held], trials=trials,
                        outcome=infra or (last.outcome if last else Outcome.UNKNOWN),
-                       reward=last.reward if last and last.outcome.completed else None)
+                       reward=last.reward if last and last.outcome.completed else None,
+                       tokens=accounting.add([t.tokens for t in trials]))
 
 
 def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str] | None:
@@ -338,9 +344,48 @@ def _receipt(root: Path, workers: list[WorkerResult]) -> tuple[Outcome, str] | N
     return (Outcome.HARNESS_ERROR if phase == "setup_failed" else Outcome.UNKNOWN), why
 
 
-def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]]) -> RunResult:
+def _missing_agents(result: RunResult) -> bool:
+    return result.planned_agents is not None and len(result.agents) < result.planned_agents
+
+
+def local_agent_tokens(root: Path, name: str, row: dict) -> accounting.TokenSummary | None:
+    """Controller usage, then a contained worker event log; never follow symlinks."""
+    if usage := accounting.models(row.get("tokens")):
+        return usage
+    if not isinstance(name, str) or Path(name).name != name:
+        return None
+    folder = root / "events"
+    path = folder / f"{name}.jsonl"
+    try:
+        if folder.is_symlink() or path.is_symlink() or not path.resolve(strict=True).is_relative_to(
+                root.resolve(strict=True)):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return accounting.events(path)
+
+
+def local_removed_tokens(root: Path, run: dict, included: set[str]) -> list[accounting.TokenSummary | None]:
+    """Removed agents contribute to spend, but do not become voters or affect outcomes."""
+    out = []
+    for row in run.get("removed_agents") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str) or row["name"] in included:
+            continue
+        usage = local_agent_tokens(root, row["name"], row)
+        # An empty controller token map means this removed agent used no reported tokens.
+        if usage is not None:
+            out.append(usage)
+        elif row.get("tokens") != {}:
+            out.append(None)
+    return out
+
+
+def _settle(result: RunResult, run_reasons: list[tuple[Outcome, str]],
+            extra_tokens: list[accounting.TokenSummary | None] | None = None) -> RunResult:
     """The run's outcome: completed only when every agent is and nothing else is wrong. A sweep
     receipt's failure is evidence too: an agent without any of its own takes it."""
+    result.tokens = (None if _missing_agents(result) else
+                     accounting.add([a.tokens for a in result.agents] + (extra_tokens or [])))
     own = list(run_reasons)  # the run's own, not one agent's
     if (receipt := _receipt(result.root, result.workers)) is not None:
         own.append(receipt)
@@ -446,13 +491,18 @@ def _local(root: Path, run: dict) -> RunResult:
         agents=[_agent(n, trials.get(n, []), list(workers.values())) for n in names],
         workers=sorted(workers.values(), key=lambda w: w.id),
         exports=_exports(root, harbor / "_worker" / "resources", None))  # legion.worker.harbor
+    recorded = {a.get("name"): a for a in (run.get("agents") or []) + (run.get("removed_agents") or [])
+                if isinstance(a, dict)}
+    for agent in result.agents:
+        agent.tokens = local_agent_tokens(root, agent.name, recorded.get(agent.name, {})) or agent.tokens
+    removed_tokens = local_removed_tokens(root, run, set(names))
     reasons = []
     if ended is None:
         reasons.append((Outcome.UNKNOWN, "the run has not ended"))
     if run.get("stop_reason") in LOCAL_FAILURES:
         reasons.append((Outcome.UNKNOWN, f"the run stopped on an error ({run['stop_reason']})"))
     reasons += _unattributed(workers.values())
-    return _settle(result, reasons)
+    return _settle(result, reasons, removed_tokens)
 
 
 # --------------------------------------------------------------------------- slurm
@@ -563,6 +613,7 @@ class MajorityVote(BaseModel):
     outcome: Outcome  # the runs' outcome: completed when every one is
     groups: dict[str, int]  # CORRECT, or a wrong answer (WRONG_CORRECT for "<correct>"): its votes
     votes: list[Vote]
+    output_tokens: int | None = None
 
 
 class MajoritySummary(BaseModel):
@@ -661,7 +712,10 @@ def majority_vote(runs: Iterable[RunResult | str | Path], *, by: Literal["run", 
             reason="; ".join(reasons) or None,
             outcome=next((o for o in _ORDER[1:] if any(r.outcome is o for r in voting)),
                          Outcome.COMPLETED),
-            groups=groups, votes=votes))
+            groups=groups, votes=votes,
+            output_tokens=(usage.output if not any(_missing_agents(r) for r in voting)
+                           and (usage := accounting.add([
+                r.agent(v.agent).tokens if v is not None else None for _, r, v in pool])) else None)))
     scored = [v for v in out if v.score is not None]
     k_counts = dict(sorted(Counter(v.k for v in scored).items(), reverse=True))
     return MajoritySummary(
