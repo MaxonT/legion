@@ -45,3 +45,59 @@ synchronization when available. Export latency and unique-context budgets requir
 summaries; missing sessions, skipped records, and missing team boards suppress latency. Parallel voting latency is the exact expected maximum across sampled solo rollouts, including
 abstentions. A capped straggler estimate is a lower bound. The serial speedup is mean serial latency divided by mean
 team latency over paired tasks with complete data.
+
+## Model selection
+
+`--selector` compares solo trajectories using the model and `inference` resolved by their runs.
+All solo runs must agree on those settings. Use `--selector-spec` to supply a standard Legion
+spec instead; `${VAR}` substitution follows the launch spec rules. Both modes can use a
+read/write cache:
+
+```sh
+legion ladder --team aops-team --solo aops-solo --selector \
+  --selector-cache aops-select.jsonl --json
+```
+
+A cache created by `legion sweep` or a live ladder pass can be scored strictly offline:
+
+```sh
+legion ladder --team imo-team --solo imo-solo --selector-cache imo-select.jsonl \
+  --selector-artifact /app/proof.md --json
+```
+
+The cache-only mode fails if a required draw is absent. Use the same `--size`, `--seed`,
+`--selector-draws` and artifact paths as the live pass. `--selector-draws` defaults to four.
+A `--selector-spec` can provide settings for older exports without recorded inference metadata.
+OpenAI and vLLM Chat Completions are supported; the selector uses the `Inference` endpoint,
+model, key environment, reasoning and token settings. Requests are balanced across endpoints
+and limited by `inference.max_working` when set. With no selector options, the ladder stays
+strictly offline and its output is unchanged.
+
+`--selector-artifact` is repeatable. A leading slash names a container path under
+`artifacts/`; a relative path can name a trial file or an artifact. Explicit artifacts take
+precedence; otherwise the selector uses assistant messages from the final trajectory or Pi session,
+appending the extracted answer when available. The answer alone is a fallback. The first
+available user message supplies problem context. Candidate text is bounded by the configured
+context window. The maximum is approximately 64,000 characters across candidates; smaller
+context windows tighten that limit.
+
+Selection draws subsets without replacement, shuffles their numbering with `--seed`, and
+inherits the selected trial's verifier reward. A size-one selection computes the exact mean
+without a model call. The model finishes with `<choice>k</choice>`; one corrective retry follows
+an invalid response. A draw still malformed is unscored. Fractional `n_B` interpolates adjacent
+sizes and is capped at the pool size.
+
+The JSON `selector` object reports task-weighted `select_N` and `select_n_B` means and bootstrap
+intervals, with scored, unscored and insufficient-pool task counts. Select@N is null if any task
+has fewer than N candidates; unscored tasks are excluded and counted. `per_task` contains
+`select_N`, `select_n_B`, and per-size `draws_by_size`. `tokens_by_size` reports prompt and
+completion token means and medians per model call. The JSONL cache stores non-secret model and
+inference metadata, request hashes, selected indices (or null for unscored draws), and token
+usage, not candidate or response text. Both scored and unscored draws are reused.
+
+Selection latency adds the maximum sampled candidate's derived latency to selector token usage
+modeled with Legion's fixed prefill and decode rates, including malformed-output retries. It is
+unavailable if a candidate latency or required selector usage is missing. At size one there is no
+selector cost. For tasks with no extracted answers at all, selector mode treats each trial as a
+distinct vote in the existing vote-based ladder calculations. Those vote comparisons do not
+measure agreement between proofs; answer-bearing tasks retain their ordinary abstention behavior.

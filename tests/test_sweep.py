@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -5,8 +6,10 @@ import sys
 import time
 from pathlib import Path
 from subprocess import CompletedProcess, check_output
+from types import SimpleNamespace
 
 import httpx
+import huggingface_hub
 import pytest
 from typer.testing import CliRunner
 
@@ -16,6 +19,7 @@ from legion.cli import app
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
 from legion.harbor.results import write_json
+from legion.models import SwarmSpec
 from legion.results import Outcome
 from legion.specrender import read_env_file
 from legion.sweep import Attempt, make_plan
@@ -273,7 +277,8 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
 
 
-def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False) -> None:
+def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,
+                  managed: bool = False, account_failure: bool = False) -> dict[str, list[dict]]:
     """A fresh sweep attempt's world, faked where tests cannot reach: the Hub (the task pin, the
     bucket check), the model probe, Slurm (each job up at once) and the run's controller, whose
     swarm runs one agent to a 0 reward at once. `crash`: r0's worker crashes. `egress`: r0's
@@ -289,40 +294,70 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False)
     monkeypatch.setattr("legion.controller.preflight.run_preflight", preflight)
     swarms: dict[str, dict] = {}  # what the run's controller holds: name -> {released}
     jobs: set[str] = set()  # live Slurm job names
+    server_rows = {}
 
     def http(request):
         path, parts = request.url.path, request.url.path.split("/")
         name = parts[2] if len(parts) > 2 and parts[1] == "swarms" else None
         if path == "/healthz":
             return httpx.Response(200, json={"ok": True, "process": 1})
+        if managed and path == f'/swarms/{name}/servers':
+            if request.method == 'POST':
+                groups, _ = ops.server_groups(SwarmSpec.model_validate(json.loads(request.content)))
+                server_rows[name] = [{'group': group, 'replica': 0, 'job_id': f'server-{name}',
+                                      'stage': 'RUNNING', 'state': 'ready', 'model': 'test-model',
+                                      'kind': 'hf_jobs', 'flavor': 'a10g-small',
+                                      'url': 'http://model.example/v1'} for group in groups]
+                return httpx.Response(200, json=server_rows[name])
+            if request.method == 'DELETE':
+                rows = server_rows.pop(name, [])
+                return httpx.Response(200, json={'cancelled': [row['job_id'] for row in rows]})
+            return httpx.Response(200, json=server_rows.get(name, []))
         if path == f"/swarms/{name}/preflight":
             return httpx.Response(200, json={"ok": True, "unverified": 0, "results": []})
         if path == f"/swarms/{name}/tools":  # Harbor's built-in tools
             return httpx.Response(200, json={"version": "0" * 16, "tools": []})
         if request.method == "PUT" and path == f"/swarms/{name}":  # created: its worker ran
-            swarms[name] = {"released": False}
+            submitted = json.loads(request.content)
+            count = sum(item['replicas'] for item in submitted['types'].values()) if managed else 1
+            swarms[name] = {"released": False, 'spec': submitted, 'count': count}
             if egress and name.endswith("-r0"):
                 return httpx.Response(200, json={})
-            trial = Path(root, name.rsplit("-", 2)[1], name, "results", name, "agent-001",
-                         "trials", f"{name}-agent-001-t1", "result.json")
-            trial.parent.mkdir(parents=True)
-            write_json(trial, {"exception_info": None, "verifier_result": {"rewards": {"reward": 0}}})
+            for number in range(1, count + 1):
+                agent = f'agent-{number:03d}'
+                trial = Path(root, name.rsplit("-", 2)[1], name, "results", name, agent,
+                             "trials", f"{name}-{agent}-t1", "result.json")
+                trial.parent.mkdir(parents=True)
+                write_json(trial, {"exception_info": None, "task_name": "same",
+                                   "agent_result": {"n_input_tokens": 5, "n_output_tokens": 10},
+                                   "verifier_result": {"rewards": {"reward": 0}}})
+                if managed:
+                    (trial.parent / 'artifacts/app').mkdir(parents=True)
+                    (trial.parent / 'artifacts/app/answer.txt').write_text('answer')
             return httpx.Response(200, json={})
         stuck = egress and name is not None and name.endswith("-r0")  # its Trial never starts
         if path == f"/swarms/{name}" and name in swarms:
             loop = {"state": "running", "agents_done": 1} if stuck else {"state": "done"}
-            return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
-                "agents_total": 1, "pending_prompts": 0,
+            saved_spec = swarms[name]['spec'] if managed else {"compute": {"kind": "slurm"}}
+            if managed:
+                for item in saved_spec['types'].values():
+                    item['resolved_model'] = {'model_id': 'test-model', 'inference': {
+                        'urls': ['http://model.example/v1'], 'hf_jobs': {
+                            'flavor': 'a10g-small', 'tool_call_parser': 'hermes'}}}
+            count = swarms[name]['count']
+            return httpx.Response(200, json={"spec": saved_spec, "status": {
+                "agents_total": count, "pending_prompts": 0,
                 "released": {"unsynced": {}} if swarms[name]["released"] else None,
-                "types": {"agent": {"loop": loop, "replicas": 1, "health": "ok",
-                                    "agents_by_state": {"idle": 1}}}}})
+                "types": {"agent": {"loop": loop, "replicas": count, "health": "ok",
+                                    "agents_by_state": {"idle": count}}}}})
         if path.startswith("/swarms/") and name not in swarms:
             return httpx.Response(404, json={"detail": "no such swarm"})
         if path == "/workers":
             name = request.url.params["swarm"]
             return httpx.Response(200, json=[{
                 "id": "worker-1", "job_id": None if swarms[name]["released"] else "555",
-                "agents": ["agent-001"], "crashes": int(crash and name.endswith("-r0"))}])
+                "agents": [f'agent-{number:03d}' for number in range(1, swarms[name]['count'] + 1)],
+                "crashes": int(crash and name.endswith("-r0"))}])
         if path == f"/swarms/{name}/loop":
             reason = "egress_probe_failed" if stuck else "max_rounds"
             return httpx.Response(200, json=[{"per_agent": {"agent-001": {"done_reason": reason}}}])
@@ -347,12 +382,13 @@ def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False)
         elif argv[0] == "scancel":
             jobs.difference_update(argv[1:])
         elif argv[0] == "sacct":
-            stdout = "worker-1|555|COMPLETED|0:0\n"
+            stdout = 'worker-1|555|FAILED|1:0\n' if account_failure else 'worker-1|555|COMPLETED|0:0\n'
         return CompletedProcess(argv, 0, stdout, "")
 
     monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
         base_url="https://controller.example", transport=httpx.MockTransport(http)))
     monkeypatch.setattr(ops, "_slurm", slurm)
+    return server_rows
 
 
 def test_a_fresh_attempt_and_its_retry_agree_with_legion_results(matrix, tmp_path, monkeypatch):
@@ -1016,3 +1052,392 @@ def test_controller_death_during_final_checkpoint_recovers_cell_without_stopping
     ]
     cell_b = plan.cells[1].key
     assert rows[cell_b]["status"] == "completed" and len(rows[cell_b]["attempts"]) == 1
+
+
+def test_selector_plan_is_offline(matrix, tmp_path, respx_mock):
+    matrix.write_text(matrix.read_text() + '''\nselector:\n  size: 2\n  draws: 4\n  artifact: [/app/proof.md]\n''')
+    root = tmp_path / 'runs'
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), '--plan'])
+    assert result.exit_code == 0, result.output
+    plan = json.loads(result.output)
+    assert plan['selector']['size'] == 2
+    assert plan['selector']['artifact'] == ['/app/proof.md']
+    assert not root.exists()
+    assert not respx_mock.calls
+
+
+
+
+def test_selector_plan_accepts_managed_servers_without_network(matrix):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+                                            '  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--plan'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['selector']['size'] == 2
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_selector_omitted_keeps_existing_sweep_fingerprint(matrix):
+    plan = sweep.make_plan(matrix)
+    original_config = plan.config.model_dump(exclude={'selector'})
+    expected = json.dumps([original_config, [cell.fingerprint for cell in plan.cells], None], sort_keys=True, default=str)
+    assert plan.fingerprint == hashlib.sha256(expected.encode()).hexdigest()
+
+
+def test_selector_plan_validates_filters_and_interpolated_overrides(matrix, monkeypatch, respx_mock):
+    monkeypatch.setenv('SELECTOR_MODEL', 'different-model')
+    matrix.write_text(matrix.read_text() + '''\nselector:\n  model: ${SELECTOR_MODEL}\n  inference:\n    urls: [http://selector.example/v1]\n  solo: [a]\n  size: 2\n''')
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--plan'])
+    assert result.exit_code == 0, result.output
+    assert not respx_mock.calls
+    matrix.write_text(matrix.read_text().replace('solo: [a]', 'solo: [missing]'))
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--plan'])
+    assert result.exit_code == 1
+    assert 'missing' in result.output
+
+
+@pytest.mark.parametrize('missing_host', [False, True])
+def test_abandon_unreachable_controller_cancels_managed_jobs(matrix, tmp_path, monkeypatch, missing_host):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+        '  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    root = tmp_path / 'runs'
+    _, run = _record(root, matrix, 'running')
+    (run / 'experiment').mkdir()
+    shutil.copy(spec, run / 'experiment/spec.yaml')
+    write_json(run / 'attempt.json', Attempt(phase='running', selector_server_held=True,
+        selector_server_jobs=['server-job']).model_dump())
+    if not missing_host:
+        (run / 'hosts').mkdir()
+        (run / 'hosts/controller.host').write_text('controller.example:443\n')
+    monkeypatch.setenv('HF_TOKEN', 'test-only')
+    jobs = {'server-job'}
+    class FakeHub:
+        def __init__(self, **kwargs):
+            pass
+        def whoami(self):
+            return {'name': 'test'}
+        def list_jobs(self, labels, namespace):
+            return [SimpleNamespace(id=job, labels={'inference': labels.get('inference', 'group')},
+                    status=SimpleNamespace(stage='RUNNING', expose_urls=[])) for job in jobs]
+        def cancel_job(self, job_id, namespace):
+            jobs.discard(job_id)
+    monkeypatch.setattr(huggingface_hub, 'HfApi', FakeHub)
+    def unavailable(request):
+        raise httpx.ConnectError('controller unreachable')
+    monkeypatch.setattr(client, 'connect', lambda _: httpx.Client(
+        base_url='http://controller.example', transport=httpx.MockTransport(unavailable)))
+    monkeypatch.setattr(ops, '_slurm', lambda *args: CompletedProcess(args, 0, '', ''))
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), '--abandon', run.name])
+    assert result.exit_code == 0, result.output
+    assert not jobs
+    receipt = json.loads((run / 'attempt.json').read_text())
+    assert receipt['phase'] == 'infrastructure_failure' and not receipt['selector_server_held']
+
+
+@pytest.mark.parametrize('selector_fails', [False, True])
+def test_managed_sweep_runs_selection_before_server_cleanup(matrix, tmp_path, monkeypatch, respx_mock,
+                                                            selector_fails):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+        '  api_key_env: HF_INFERENCE_TOKEN\n  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    monkeypatch.setenv('HF_INFERENCE_TOKEN', 'test-inference-key')
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n  draws: 1\n')
+    root = tmp_path / 'runs'
+    server_rows = _fake_cluster(monkeypatch, root, crash=False, managed=True)
+    route = respx_mock.post('http://model.example/v1/chat/completions')
+    if selector_fails:
+        reply = httpx.Response(400, text='bad request')
+    else:
+        reply = httpx.Response(200, json={'choices': [{'message': {'content': '<choice>1</choice>'}}],
+                                         'usage': {'prompt_tokens': 5, 'completion_tokens': 2}})
+    def answer(request):
+        assert len(server_rows) == 2
+        return reply
+    route.mock(side_effect=answer)
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    assert result.exit_code == int(selector_fails), result.output
+    if selector_fails:
+        assert 'HTTP 400' in result.output
+    rows = [json.loads(line) for line in (root / 'rows.jsonl').read_text().splitlines()]
+    assert all(row['status'] == 'completed' for row in rows)
+    assert route.call_count == 1
+    assert all(not json.loads((root / row['selected_attempt'] / 'attempt.json').read_text())['selector_server_held']
+               for row in rows)
+    if not selector_fails:
+        resumed = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+        assert resumed.exit_code == 0, resumed.output
+        assert route.call_count == 1
+
+
+def test_managed_sweep_with_team_scores_equal_budget(matrix, tmp_path, monkeypatch, respx_mock):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+        '  api_key_env: HF_INFERENCE_TOKEN\n  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    monkeypatch.setenv('HF_INFERENCE_TOKEN', 'test-inference-key')
+    matrix.write_text(matrix.read_text() + '''    c:
+      agents:
+        count: 2
+selector:
+  size: 2
+  draws: 1
+''')
+    root = tmp_path / 'runs'
+    servers_live = _fake_cluster(monkeypatch, root, crash=False, managed=True)
+    def answer(request):
+        assert len(servers_live) == 2  # Team servers have already been drained.
+        return httpx.Response(200, json={'choices': [{'message': {'content': '1'}}],
+            'usage': {'prompt_tokens': 5, 'completion_tokens': 2}})
+    route = respx_mock.post('http://model.example/v1/chat/completions').mock(side_effect=answer)
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    assert result.exit_code == 0, result.output
+    assert route.call_count == 1
+    rows = [json.loads(line) for line in (root / 'rows.jsonl').read_text().splitlines()]
+    plan = make_plan(matrix)
+    by_cell = {cell.key: cell for cell in plan.cells}
+    team = [root / row['selected_attempt'] for row in rows if by_cell[row['cell']].agents == 2]
+    solo = [root / row['selected_attempt'] for row in rows if by_cell[row['cell']].agents == 1]
+    ladder_args = ['ladder', '--team', str(team[0]), '--size', '2', '--selector-cache',
+                   str(root / 'selector-cache.jsonl'), '--selector-draws', '1', '--json']
+    for path in solo:
+        ladder_args += ['--solo', str(path)]
+    result = CliRunner().invoke(app, ladder_args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['selector']['select_n_B']['mean'] == 0
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize('block', [
+    'size: 0', 'draws: 0', 'cache: ../outside', 'artifact: ["  "]',
+    'solo: [not-a-cell]', 'model: "   "', 'inference: {api_format: anthropic_messages, urls: [http://model.example/v1]}',
+])
+def test_selector_plan_rejects_invalid_configuration(matrix, block, respx_mock):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  ' + block + '\n')
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--plan'])
+    assert result.exit_code != 0
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize(('teardown_fails', 'empty_cache'), [(False, False), (True, False), (False, True)])
+def test_selector_only_server_resume_and_teardown(matrix, tmp_path, monkeypatch, respx_mock, teardown_fails,
+                                                  empty_cache):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+        '  api_key_env: HF_INFERENCE_TOKEN\n  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    monkeypatch.setenv('HF_INFERENCE_TOKEN', 'test-inference-key')
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n  draws: 1\n')
+    root = tmp_path / 'runs'
+    _fake_cluster(monkeypatch, root, crash=False, managed=True)
+    route = respx_mock.post('http://model.example/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '1'}}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 2}})
+    respx_mock.get('http://model.example/v1/models').respond(200, json={'data': [{'id': 'test-model'}]})
+    args = ['sweep', str(matrix), '--root', str(root)]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    cache = root / 'selector-cache.jsonl'
+    cache.write_text('' if empty_cache else cache.read_text().splitlines()[0] + '\n')
+    state = {'job': None, 'cancelled': False, 'cancel_attempted': False}
+    class FakeHub:
+        def __init__(self, **kwargs):
+            pass
+        def whoami(self):
+            return {'name': 'test'}
+        def list_jobs_hardware(self):
+            return [SimpleNamespace(name='a10g-small', accelerator=SimpleNamespace(quantity=1))]
+        def list_jobs(self, labels, namespace):
+            if teardown_fails and state['cancel_attempted']:
+                raise RuntimeError('job listing unavailable')
+            job = state['job']
+            return [job] if job and not state['cancelled'] and all(job.labels.get(k) == v for k, v in labels.items()) else []
+        def run_job(self, **kwargs):
+            job = SimpleNamespace(id='job1', labels=kwargs['labels'],
+                status=SimpleNamespace(stage='RUNNING', expose_urls=['http://model.example']))
+            state['job'] = job
+            return job
+        def inspect_job(self, job_id, namespace):
+            return state['job']
+        def cancel_job(self, job_id, namespace):
+            state['cancel_attempted'] = True
+            if teardown_fails:
+                raise RuntimeError('cancel failed')
+            state['cancelled'] = True
+    monkeypatch.setattr(huggingface_hub, 'HfApi', FakeHub)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == int(teardown_fails), result.output
+    assert route.call_count == 2
+    if teardown_fails:
+        assert 'cleanup not confirmed' in result.output
+    else:
+        assert state['cancelled']
+
+
+def test_transient_managed_controller_error_keeps_attempt_open(matrix, tmp_path, monkeypatch):
+    matrix.write_text('run_timeout: 10s\nmatrix:\n  trial:\n    a: {}\nselector:\n  size: 2\n')
+    root = tmp_path / 'runs'
+    _, run = _record(root, matrix, 'running')
+    write_json(run / 'attempt.json', Attempt(phase='running', selector_server_held=True,
+        selector_server_jobs=['server-job']).model_dump())
+    (run / 'hosts').mkdir()
+    (run / 'hosts/controller.host').write_text('controller.example:443\n')
+    calls = {'swarm': 0, 'delete': 0}
+    def http(request):
+        if request.method == 'DELETE':
+            calls['delete'] += 1
+        if request.url.path == f'/swarms/{run.name}':
+            calls['swarm'] += 1
+            if 2 <= calls['swarm'] <= 6:
+                raise httpx.ConnectError('temporary interruption')
+            return httpx.Response(200, json={'status': {'generation': 1}})
+        return httpx.Response(200, json={'ok': True, 'process': 1})
+    monkeypatch.setattr(client, 'connect', lambda _: httpx.Client(
+        base_url='http://controller.example', transport=httpx.MockTransport(http)))
+    monkeypatch.setattr(ops, '_slurm', lambda *args: CompletedProcess(args, 0, 'RUNNING\n', ''))
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    assert result.exit_code == 1
+    receipt = json.loads((run / 'attempt.json').read_text())
+    assert receipt['phase'] == 'running' and receipt['selector_server_held']
+    assert not receipt['failure'] and calls['delete'] == 0
+
+
+def test_abandon_preserves_unconfirmed_server_cancellation(matrix, tmp_path, monkeypatch):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    root = tmp_path / 'runs'
+    _, run = _record(root, matrix, 'running')
+    write_json(run / 'attempt.json', Attempt(phase='running', selector_server_held=True,
+        selector_server_jobs=['server-job']).model_dump())
+    (run / 'hosts').mkdir()
+    (run / 'hosts/controller.host').write_text('controller.example:443\n')
+    def http(request):
+        if request.method == 'DELETE':
+            return httpx.Response(200, json={'cancelled': []})
+        return httpx.Response(200, json=[{'job_id': 'server-job', 'stage': 'RUNNING'}])
+    monkeypatch.setattr(client, 'connect', lambda _: httpx.Client(
+        base_url='http://controller.example', transport=httpx.MockTransport(http)))
+    monkeypatch.setattr(ops, '_slurm', lambda *args: CompletedProcess(args, 0, '', ''))
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root), '--abandon', run.name])
+    assert result.exit_code == 1
+    assert 'cancellation was not confirmed' in result.output
+    assert json.loads((run / 'attempt.json').read_text())['selector_server_held']
+
+
+def test_abandon_retries_controller_shutdown_after_confirmed_cancellation(matrix, tmp_path, monkeypatch):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 2\n')
+    root = tmp_path / 'runs'
+    _, run = _record(root, matrix, 'running')
+    write_json(run / 'attempt.json', Attempt(phase='running', selector_server_held=True,
+        selector_server_jobs=['server-job']).model_dump())
+    (run / 'hosts').mkdir()
+    (run / 'hosts/controller.host').write_text('controller.example:443\n')
+    state = {'cancelled': False, 'checkpoints': 0, 'controller': True}
+    def http(request):
+        if request.url.path.endswith('/servers'):
+            if request.method == 'DELETE':
+                cancelled = [] if state['cancelled'] else ['server-job']
+                state['cancelled'] = True
+                return httpx.Response(200, json={'cancelled': cancelled})
+            return httpx.Response(200, json=[] if state['cancelled'] else [{'job_id': 'server-job', 'stage': 'RUNNING'}])
+        if request.url.path == f'/swarms/{run.name}':
+            return httpx.Response(200, json={'spec': {'compute': {'kind': 'slurm'}}})
+        if request.url.path == '/swarms':
+            return httpx.Response(200, json=[{'swarm': run.name, 'released': True}])
+        if request.url.path == '/checkpoint':
+            state['checkpoints'] += 1
+            return httpx.Response(500, text='checkpoint unavailable') if state['checkpoints'] == 1 else httpx.Response(200, json={'files': 1})
+        pytest.fail(f'unexpected controller call {request.method} {request.url.path}')
+    def slurm(*args):
+        if args[0] == 'squeue':
+            names = args[args.index('-n') + 1].split(',')
+            active = state['controller'] and any(name.startswith('legion-ctl-') for name in names)
+            return CompletedProcess(args, 0, 'RUNNING\n' if active else '', '')
+        if args[0] == 'scancel':
+            state['controller'] = False
+        return CompletedProcess(args, 0, '', '')
+    monkeypatch.setattr(client, 'connect', lambda _: httpx.Client(
+        base_url='http://controller.example', transport=httpx.MockTransport(http)))
+    monkeypatch.setattr(ops, '_slurm', slurm)
+    args = ['sweep', str(matrix), '--root', str(root), '--abandon', run.name]
+    first = CliRunner().invoke(app, args)
+    assert first.exit_code == 1
+    receipt = json.loads((run / 'attempt.json').read_text())
+    assert receipt['selector_server_held'] and receipt['selector_servers_cancelled'] == ['server-job']
+    second = CliRunner().invoke(app, args)
+    assert second.exit_code == 0, second.output
+    assert not json.loads((run / 'attempt.json').read_text())['selector_server_held']
+
+
+def test_public_sweep_scores_completed_solo_when_team_incomplete(matrix, tmp_path, respx_mock):
+    matrix.write_text(matrix.read_text() + '\nselector:\n  size: 1\n  solo: [a]\n  team: [b]\n')
+    root = tmp_path / 'runs'
+    plan, run = _record(root, matrix, 'completed')
+    second = root / plan.cells[1].key / f'sweep-test-{plan.cells[1].key}-r0'
+    second.mkdir(parents=True)
+    write_json(second / 'attempt.json', Attempt(phase='infrastructure_failure', failure='worker_crash').model_dump())
+    (run / 'run.json').write_text(json.dumps({
+        'swarm': run.name, 'started_at': '2026-11-27T10:00:00+00:00',
+        'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+        'spec': {'types': {'agent': {'replicas': 1, 'harbor': {'config': {'task': {}}}}}},
+        'agents': [{'name': 'a', 'worker': 'w0'}], 'workers': [{'id': 'w0', 'crashes': 0}]}))
+    trial = run / 'agents/_harbor/a/trials/t1'
+    (trial / 'verifier').mkdir(parents=True)
+    (trial / 'result.json').write_text(json.dumps({'task_name': 'same',
+        'verifier_result': {'rewards': {'reward': 1}},
+        'agent_result': {'n_input_tokens': 5, 'n_output_tokens': 10}}))
+    (trial / 'verifier/grade.json').write_text(json.dumps({'submission': 'yes'}))
+    notes = []
+    rows = sweep.execute(plan, root, say=notes.append)
+    assert [row['status'] for row in rows] == ['completed', 'infrastructure_failure']
+    assert any('team cells are incomplete' in line for line in notes)
+    assert (root / 'selector-cache.jsonl').is_file()
+    assert not respx_mock.calls
+
+
+def test_lost_managed_controller_saves_reconciliation_cleanup_failure(matrix, tmp_path, monkeypatch):
+    matrix.write_text('run_timeout: 10s\nmatrix:\n  trial:\n    a: {}\nselector:\n  size: 2\n')
+    root = tmp_path / 'runs'
+    _, run = _record(root, matrix, 'running')
+    write_json(run / 'attempt.json', Attempt(phase='running', selector_server_held=True,
+        selector_server_jobs=['server-job']).model_dump())
+    (run / 'hosts').mkdir()
+    (run / 'hosts/controller.host').write_text('controller.example:443\n')
+    def unavailable(request):
+        raise httpx.ConnectError('controller unreachable')
+    monkeypatch.setattr(client, 'connect', lambda _: httpx.Client(
+        base_url='http://controller.example', transport=httpx.MockTransport(unavailable)))
+    monkeypatch.setattr(ops, '_slurm', lambda *args: CompletedProcess(args, 0, '', ''))
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    assert result.exit_code == 1
+    receipt = json.loads((run / 'attempt.json').read_text())
+    assert receipt['phase'] == 'running' and receipt['selector_server_held']
+    assert 'without the staged spec' in receipt['note']
+    assert (root / 'rows.jsonl').is_file()
+
+
+def test_post_drain_worker_failure_releases_managed_server(matrix, tmp_path, monkeypatch, respx_mock):
+    spec = matrix.parent / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('  urls: [http://model.example/v1]',
+        '  api_key_env: HF_INFERENCE_TOKEN\n  hf_jobs:\n    flavor: a10g-small\n    tool_call_parser: hermes'))
+    monkeypatch.setenv('HF_INFERENCE_TOKEN', 'test-inference-key')
+    matrix.write_text('run_timeout: 10s\nmatrix:\n  trial:\n    a: {}\nselector:\n  size: 1\n')
+    root = tmp_path / 'runs'
+    live = _fake_cluster(monkeypatch, root, crash=False, managed=True, account_failure=True)
+    result = CliRunner().invoke(app, ['sweep', str(matrix), '--root', str(root)])
+    assert result.exit_code == 1
+    [row] = [json.loads(line) for line in (root / 'rows.jsonl').read_text().splitlines()]
+    receipt = json.loads((root / row['selected_attempt'] / 'attempt.json').read_text())
+    assert receipt['failure'] == 'worker_accounting_failed'
+    assert not receipt['selector_server_held'] and not live
+    assert not respx_mock.calls

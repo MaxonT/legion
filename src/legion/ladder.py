@@ -228,7 +228,7 @@ def _sweep_sources(root: Path) -> list[export.Source]:
     return sources
 
 
-def load_paths(paths: list[Path], *, threshold: float = 1.0) -> list[dict]:
+def load_paths(paths: list[Path], *, threshold: float = 1.0, selector_artifacts: list[str] | None = None) -> list[dict]:
     """Load exports and raw runs, rejecting overlapping inputs."""
     rows = []
     seen = set()
@@ -236,12 +236,12 @@ def load_paths(paths: list[Path], *, threshold: float = 1.0) -> list[dict]:
         path = path.resolve()
         index = path if path.name == 'index.jsonl' else path / 'index.jsonl'
         if index.is_file():
-            batch = _read_index(index)
+            batch = _read_index(index, selector_artifacts=selector_artifacts)
         elif path.is_dir() and (path.parent / 'index.jsonl').is_file():
-            batch = _read_index(path.parent / 'index.jsonl', path.name)
+            batch = _read_index(path.parent / 'index.jsonl', path.name, selector_artifacts=selector_artifacts)
         elif not (path / 'rows.jsonl').is_file() and (results._bundle(path) or
                 len([p for p in path.glob('.legion/*/run.json') if results._bundle(p.parent)]) == 1):
-            batch = _local_rows(path, threshold=threshold)
+            batch = _local_rows(path, threshold=threshold, selector_artifacts=selector_artifacts)
         else:
             sources = _sweep_sources(path) if (path / 'rows.jsonl').is_file() else export.local_sources(path)
             batch = []
@@ -251,12 +251,12 @@ def load_paths(paths: list[Path], *, threshold: float = 1.0) -> list[dict]:
                 if source.status in export.UNSETTLED:
                     raise ValueError(f'{source.name}: unsettled attempt')
                 if source.run_dir is not None:
-                    batch.extend(_local_rows(source.run_dir, threshold=threshold))
+                    batch.extend(_local_rows(source.run_dir, threshold=threshold, selector_artifacts=selector_artifacts))
                 else:
                     with tempfile.TemporaryDirectory() as tmp:
                         out = Path(tmp) / 'export'
                         export.export([source], out, export.Secrets(shell=False))
-                        part = _read_index(out / 'index.jsonl')
+                        part = _read_index(out / 'index.jsonl', selector_artifacts=selector_artifacts)
                         for row in part:
                             row['_source'] = str(path)
                         batch.extend(part)
@@ -274,12 +274,18 @@ def _number(value, name):
     return value
 
 
-def _local_rows(path: Path, *, threshold: float = 1.0) -> list[dict]:
+def _local_rows(path: Path, *, threshold: float = 1.0, selector_artifacts: list[str] | None = None) -> list[dict]:
     run = results.load(path)
     if not run.outcome.completed or run.run_reasons or not run.agents:
         raise ValueError(f'{path}: incomplete or failed run: {run.reasons}')
     summary = results.majority_vote([run], by='run', threshold=threshold)
-    if any(group.reason for group in summary.votes):
+    if selector_artifacts is not None:
+        # Selection can use a proof or trajectory even when voting has no extracted answer.
+        from legion.selector import extract
+        from legion.selector_config import from_run
+    if any(group.reason for group in summary.votes) and not (selector_artifacts is not None and all(
+            not group.reason or re.fullmatch(r'\d+ of \d+ voters are correct but have no answer: check the answer sources \(--answer\)', group.reason)
+            for group in summary.votes)):
         raise ValueError(f'{path}: unscored run: ' + '; '.join(g.reason for g in summary.votes if g.reason))
     derived, new = None, None
     has_removed = False
@@ -333,22 +339,34 @@ def _local_rows(path: Path, *, threshold: float = 1.0) -> list[dict]:
     for group in summary.votes:
         for vote in group.votes:
             agent = run.agent(vote.agent)
+            candidate = None
+            if selector_artifacts is not None:
+                config = from_run(run, agent.name)
+                trial = export.safe_dir(run.root, agent.trials[-1].result_path.parent)
+                sessions = (export.safe_dir(run.root, Path('agents') / '_harbor' / agent.name / 'pi' / 'sessions')
+                            if run.compute == 'local' else None)
+                if trial:
+                    candidate = extract(trial, vote.answer, selector_artifacts, sessions=sessions)
+                else:
+                    candidate = (vote.answer.strip() or None, None) if vote.answer else (None, None)
             rows.append({'_source': str(run.root), 'job': run.attempt_id,
                          'task': group.task, 'trial': vote.trial, 'agent': vote.agent,
                          'answer': vote.answer, 'reward': vote.reward,
                          'run_outcome': run.outcome.value, 'agent_outcome': vote.outcome.value,
                          'exception_type': None, 'tokens': run.tokens.model_dump() if run.tokens else None,
                          'agent_tokens': agent.tokens.model_dump() if agent.tokens else None,
-                         'latency_s': derived, '_new_prefill': new})
+                         'latency_s': derived, '_new_prefill': new, **({'_candidate': candidate, '_selector_config': config} if selector_artifacts is not None else {})})
     return rows
 
 
-def _read_index(index: Path, job: str | None = None) -> list[dict]:
+def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list[str] | None = None) -> list[dict]:
     rows = [r for r in _rows(index) if (job is None or r.get('job') == job)
             and r.get('selected') is not False]
     if job is not None and not rows:
         raise ValueError(f'{index}: no selected rows for job {job}')
     cache = {}
+    if selector_artifacts is not None:
+        from legion.selector import extract  # Only selection needs candidate evidence.
     for row in rows:
         name = row.get('job')
         if not isinstance(name, str) or not export.NAME.fullmatch(name) or name in ('.', '..'):
@@ -378,10 +396,14 @@ def _read_index(index: Path, job: str | None = None) -> list[dict]:
         if not cache[name][1]:
             row['latency_s'] = None
         row['_source'] = str(index.resolve())
+        if selector_artifacts is not None:
+            trial = export.safe_dir(index.parent / name, row.get('trial') or '')
+            row['_candidate'] = extract(trial, row.get('answer'), selector_artifacts) if trial else ((row.get('answer') or '').strip() or None, None)
+            row['_selector_config'] = row.get('selector_config')
     return rows
 
 
-def _runs(rows: list[dict], threshold: float) -> list[dict]:
+def _runs(rows: list[dict], threshold: float, *, selection: bool = False) -> list[dict]:
     jobs = defaultdict(list)
     for row in rows:
         if row.get('selected') is False:
@@ -411,7 +433,7 @@ def _runs(rows: list[dict], threshold: float) -> list[dict]:
             answer, reward = row.get('answer'), row.get('reward')
             if type(reward) not in (int, float) or not math.isfinite(reward):
                 raise ValueError(f'{key}: trial has no finite reward')
-            if reward >= threshold and not canonical(answer):
+            if not selection and reward >= threshold and not canonical(answer):
                 raise ValueError(f'{key}: correct trial has no answer')
             votes.append((answer, reward >= threshold))
         token = selected[0].get('tokens') or {}
@@ -421,17 +443,19 @@ def _runs(rows: list[dict], threshold: float) -> list[dict]:
         runs.append({'task': next(iter(tasks)), 'votes': votes,
                      'output': output, 'total': inp + output if inp is not None and output is not None else None,
                      'unique': new + output if new is not None and output is not None else None,
-                     'latency': latency})
+                     'latency': latency, **({'candidate': selected[0].get('_candidate'),
+                     'identity': (str(selected[0].get('run') or key[1]), str(selected[0]['trial']), str(selected[0]['agent']), str(key[0]))}
+                    if selection else {})})
     return runs
 
 
 def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] | None = None,
-          *, size: int = 4, seed: int = 0, threshold: float = 1.0) -> dict:
+          *, size: int = 4, seed: int = 0, threshold: float = 1.0, selector: dict | None = None) -> dict:
     if type(size) is not int or size < 1:
         raise ValueError('team size must be positive')
     if type(threshold) not in (int, float) or not math.isfinite(threshold):
         raise ValueError('threshold must be finite')
-    team, solo, serial = (_runs(rows or [], threshold) for rows in (team_rows, solo_rows, serial_rows))
+    team, solo, serial = (_runs(rows or [], threshold, selection=selector is not None) for rows in (team_rows, solo_rows, serial_rows))
     if any(len(r['votes']) != 1 for r in solo + serial):
         raise ValueError('solo and serial runs must each contain one agent')
     groups = []
@@ -441,6 +465,20 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
             grouped[run['task']].append(run)
         groups.append(grouped)
     teams, solos, serials = groups
+    if selector is not None:
+        for task in teams.keys() | solos.keys() | serials.keys():
+            runs = teams.get(task, []) + solos.get(task, []) + serials.get(task, [])
+            answerless = not any(canonical(answer) for run in runs for answer, _ in run['votes'])
+            for run in runs:
+                votes = []
+                for i, (answer, correct) in enumerate(run['votes']):
+                    if not canonical(answer):
+                        if answerless:
+                            answer = f"__missing_{run['identity']}_{i}"
+                        elif correct:
+                            raise ValueError(f"{run['identity']}: correct trial has no answer")
+                    votes.append((answer, correct))
+                run['votes'] = votes
     tasks = sorted(teams.keys() & solos.keys())
     if not tasks:
         raise ValueError('no matched team and solo tasks')
@@ -521,4 +559,7 @@ def score(team_rows: list[dict], solo_rows: list[dict], serial_rows: list[dict] 
                             'latency_speedup': statistics.fmean(sl) / statistics.fmean(tl) if sl and statistics.fmean(tl) else None}
     elif serial_rows is not None:
         result['serial'] = {'tasks': 0, 'status': 'no matched serial tasks'}
+    if selector is not None:
+        from legion.selector import select  # Selection is opt-in and may call a model server.
+        result['selector'] = select(solos, details, nb, size=size, seed=seed, **selector)
     return result

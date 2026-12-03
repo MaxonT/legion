@@ -14,8 +14,10 @@ import secrets
 import shutil
 import tempfile
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,14 +25,15 @@ from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Literal
 
+import httpx
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from legion import ops, results, rundir
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
-from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, SwarmSpec, load_spec_yaml
+from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
 from legion.secrets_file import SecretsFileError, read_file
 from legion.specmerge import _overlay
 from legion.specrender import read_env_file
@@ -44,10 +47,47 @@ _TEARDOWN_TIMEOUT = 60.0  # s to confirm cancelled attempt jobs leave squeue bef
 _OPEN = {"preparing", "launching", "running", "draining"}
 
 
+class SelectorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    size: int = Field(default=4, strict=True, ge=1)
+    draws: int = Field(default=4, strict=True, ge=1)
+    seed: int = Field(default=0, strict=True)
+    artifact: list[str] = Field(default_factory=list)
+    solo: list[str] | None = None
+    team: list[str] | None = None
+    cache: str = "selector-cache.jsonl"
+    model: str | None = None
+    inference: Inference | None = None
+
+    @field_validator('model')
+    @classmethod
+    def _model(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError('selector model must be non-empty')
+        return value
+
+    @field_validator('artifact', 'solo', 'team')
+    @classmethod
+    def _paths_and_labels(cls, value):
+        if value is not None and any(not item.strip() for item in value):
+            raise ValueError('selector paths and labels must be non-empty')
+        return value
+
+    @field_validator('cache')
+    @classmethod
+    def _cache(cls, value):
+        path = Path(value)
+        if not value.strip() or not path.parts or path.is_absolute() or '..' in path.parts:
+            raise ValueError('selector cache must be a relative file path')
+        return value
+
+
 class SweepConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     spec: str = "spec.yaml"
+    selector: SelectorConfig | None = None
     overrides: dict[str, Any] = Field(default_factory=dict)
     matrix: dict[str, dict[str, dict[str, Any]]] = Field(min_length=1)
     max_runs: int = Field(default=1, strict=True, ge=1)
@@ -85,6 +125,38 @@ class Plan:
     fingerprint: str
     source_hash: str
     credentials: tuple[str, ...] = field(repr=False)
+
+
+def _selector_cells(config: SelectorConfig, cells: list[Cell]) -> tuple[list[Cell], list[Cell]]:
+    """Validate selector filters and inference against the complete offline plan."""
+    known = {cell.key for cell in cells} | {value for cell in cells for value in cell.labels.values()}
+    for labels in (config.solo, config.team):
+        if labels and (missing := set(labels) - known):
+            raise ValueError(f'selector: unknown cell or matrix labels: {sorted(missing)}')
+    def select_cells(labels, default):
+        return [cell for cell in cells if (cell.agents == default if labels is None else
+                cell.key in labels or any(value in labels for value in cell.labels.values()))]
+    solo = select_cells(config.solo, 1)
+    team = ([cell for cell in cells if cell.agents > 1] if config.team is None else
+            select_cells(config.team, 0))
+    if not solo:
+        raise ValueError('selector: no solo cells matched')
+    if any(cell.agents != 1 or len(cell.spec.roles()) != 1 for cell in solo):
+        raise ValueError('selector: solo cells must each contain one agent and role')
+    first = solo[0].spec
+    role = next(iter(first.roles().values()))
+    model = config.model or role.model or first.model
+    inference = config.inference or role.inference or first.inference
+    for cell in solo[1:]:
+        other = next(iter(cell.spec.roles().values()))
+        if ((config.model is None and (other.model or cell.spec.model) != model) or
+                (config.inference is None and (other.inference or cell.spec.inference) != inference)):
+            raise ValueError('selector: solo cells disagree on model/inference; set selector overrides')
+    if inference.hf_jobs is not None and inference.urls is not None:
+        raise ValueError('selector.inference cannot set both hf_jobs and urls')
+    if inference.api_format not in ('openai_chat_completions', 'vllm_chat_completions'):
+        raise ValueError(f'selector does not support api_format {inference.api_format}')
+    return solo, team
 
 
 def _digest(data: Any) -> str:
@@ -196,7 +268,14 @@ def make_plan(path: Path, *, profile: Path | None = None, secrets_file: Path | N
 
 def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
           env: dict[str, str], credentials: tuple[str, ...]) -> Plan:
-    config = SweepConfig.model_validate(_yaml(path))
+    config_data = _yaml(path)
+    if config_data.get('selector') is not None:
+        config_data['selector'] = substitute(config_data['selector'], env)
+    config = SweepConfig.model_validate(config_data)
+    if config.selector:
+        cache = Path(config.selector.cache)
+        if cache.is_absolute() or not cache.parts or '..' in cache.parts or not config.selector.cache.strip():
+            raise ValueError('selector.cache must be a relative file path inside the sweep root')
     source = (path.parent / config.spec).resolve()
     base = _overlay(_yaml(source), config.overrides)
     with tempfile.TemporaryDirectory() as temporary:
@@ -236,7 +315,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
                 or any(role.ramp is not None or role.count == 0 for role in roles.values())):
             raise ValueError(f"{labels}: sweeps need a fixed-team Slurm spec that grades every agent")
         models = [spec.inference, *(role.inference for role in roles.values())]
-        if any(inference and inference.hf_jobs for inference in models):
+        if any(inference and inference.hf_jobs for inference in models) and config.selector is None:
             raise ValueError(f"{labels}: provide existing inference endpoints for a sweep")
         if spec.type_loops().keys() != roles.keys() or not re.fullmatch(r"[0-9a-f]{40}", spec.task.revision):
             raise ValueError(f"{labels}: configure a loop and pin task.revision to a commit SHA")
@@ -247,7 +326,12 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         cells.append(cell)
     if len({cell.key for cell in cells}) != len(cells):
         raise ValueError("matrix cell keys collide")
-    fingerprint = _digest([config.model_dump(), [c.fingerprint for c in cells],
+    if config.selector:
+        _selector_cells(config.selector, cells)
+    fingerprint_config = config.model_dump()
+    if config.selector is None:
+        fingerprint_config.pop('selector')  # Existing sweeps retain their resume fingerprint.
+    fingerprint = _digest([fingerprint_config, [c.fingerprint for c in cells],
                            hashlib.sha256(profile.read_bytes()).hexdigest() if profile else None])
     return Plan(config, source, cells, fingerprint, source_hash, credentials)
 
@@ -265,7 +349,10 @@ class Attempt(BaseModel):
     run_id: str | None = None
     attempt: int | None = None
     stuck_ended: bool = False  # ended by stuck_timeout after every loop stopped (scoreable if verified)
-    drained: bool = False  # ops.down() shut the controller down cleanly; resume runs accounting directly
+    drained: bool = False  # worker release and drain completed
+    selector_server_held: bool = False  # the controller must remain live until selection
+    selector_server_jobs: list[str] = Field(default_factory=list)
+    selector_servers_cancelled: list[str] = Field(default_factory=list)
 
 
 class _Paused(Exception):
@@ -382,6 +469,8 @@ def _teardown_attempt_jobs(
     Raises `ops.SpecError` if cancellation fails or `_Paused` if jobs remain active past
     `timeout`, so callers never settle an attempt (or launch a retry) while old jobs still run."""
     limit = _TEARDOWN_TIMEOUT if timeout is None else timeout
+    if attempt.selector_server_held:
+        _stop_managed_direct(run, attempt)
     for name in [*_control_jobs(run), *_attempt_worker_names(run, attempt)]:
         if _jobs_active([name]):
             ops._scancel(name)
@@ -581,7 +670,7 @@ def drain_wait(spec: SwarmSpec | None) -> float:
     return max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S)
 
 
-def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
+def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = False) -> None:
     if attempt.failure == "controller_lost":
         _teardown_attempt_jobs(run, attempt, stop)
         return
@@ -614,7 +703,12 @@ def _drain(run: Path, attempt: Attempt, stop: Event) -> None:
         if ops.release_wait(api, run.name, progress=progress):
             attempt.failure = "unsynced_workers"
             _save(run, attempt)
-        ops.down(api, run.name)
+        if keep_servers and not attempt.failure:
+            attempt.selector_server_held = True
+        elif attempt.selector_server_held:
+            _release_selector_server(run, attempt)
+        else:
+            ops.down(api, run.name)
         attempt.drained = True
         _save(run, attempt)
     except (ClientError, ops.SpecError) as exc:
@@ -697,7 +791,8 @@ def _account_workers(run: Path, attempt: Attempt, stop: Event) -> bool:
     deadline = time.monotonic() + 60
     since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(attempt.started - 60))
     while True:
-        if not _jobs_active([*_control_jobs(run), *names]):
+        active_names = names if attempt.selector_server_held else [*_control_jobs(run), *names]
+        if not _jobs_active(active_names):
             break
         if time.monotonic() >= deadline:
             raise _Paused("attempt jobs have not finished draining")
@@ -774,6 +869,11 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             attempt.started = time.time()
             _save(run, attempt)
         if attempt.phase == "launching":
+            managed = any(block and block.hf_jobs for block in
+                          [cell.spec.inference, *(r.inference for r in cell.spec.roles().values())])
+            if plan.config.selector and managed:
+                attempt.selector_server_held = True
+                _save(run, attempt)
             try:
                 _launch(cell, run, _client(run), fresh, stop, attempt.input_hash)
             except ops.SpecError as exc:
@@ -787,8 +887,16 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     _save(run, attempt)
                     return True
                 raise
+            if attempt.selector_server_held:
+                attempt.selector_server_jobs = [r['job_id'] for r in _client(run).servers(run.name) if r.get('job_id')]
             attempt.phase = "running"
             _save(run, attempt)
+        if plan.config.selector and cell.agents == 1 and attempt.phase == "running":
+            from legion.selector_config import from_types
+            resolved = from_types(_client(run).swarm(run.name)['spec'])
+            if resolved is not None:
+                write_json(run / 'selector-inference.json',
+                           {'model': resolved[0], 'inference': resolved[1].model_dump(mode='json')})
         while attempt.phase == "running":
             _check_stop(stop)
             api = _client(run)
@@ -830,7 +938,10 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 _save(run, attempt)
             else:
                 _check_stop(stop, _POLL)
-        _drain(run, attempt, stop)
+        managed = any(block and block.hf_jobs for block in
+                      [cell.spec.inference, *(r.inference for r in cell.spec.roles().values())])
+        solo_cells = _selector_cells(plan.config.selector, plan.cells)[0] if plan.config.selector else []
+        _drain(run, attempt, stop, keep_servers=bool(managed and cell in solo_cells and not attempt.failure))
         if attempt.failure == "controller_lost":
             _teardown_attempt_jobs(run, attempt, stop)
         else:
@@ -839,6 +950,8 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                 attempt.failure = "worker_accounting_failed"
             if not attempt.failure and not _results_present(run, attempt.agents, cell.agents):
                 attempt.failure = "missing_or_failed_trials"
+            if attempt.failure and attempt.selector_server_held:
+                _release_selector_server(run, attempt)
         if attempt.failure == "worker_launch_refused":
             attempt.phase = "setup_failed"
         else:
@@ -851,6 +964,17 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         _save(run, attempt)
         return True
     except (_Paused, ClientError, ops.SpecError, OSError, TypeError, ValueError) as exc:
+        if isinstance(exc, ClientError) and exc.status is None and attempt.selector_server_held:
+            try:
+                if _wait_controller_status(_client(run), run, stop) is None:
+                    _teardown_attempt_jobs(run, attempt, stop)
+                    attempt.failure = 'controller_lost'
+                    attempt.phase = 'infrastructure_failure'
+                    attempt.note = None
+                    _save(run, attempt)
+                    return True
+            except (_Paused, ops.SpecError, OSError, TypeError, ValueError) as cleanup:
+                exc = cleanup
         attempt.note = _sweep_error(exc, plan.credentials)
         _save(run, attempt)
         return False
@@ -936,7 +1060,7 @@ def _reconcile(plan: Plan, cell: Cell, run: Path, stop: Event) -> str | None:
         _save(run, attempt)
         try:
             _teardown_attempt_jobs(run, attempt, stop)
-        except (_Paused, ops.SpecError) as exc:
+        except (_Paused, ops.SpecError, OSError, TypeError, ValueError) as exc:
             attempt.note = _sweep_error(exc, plan.credentials)
             _save(run, attempt)
             return attempt.note
@@ -979,8 +1103,10 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
                 if attempt.phase not in _OPEN:
                     raise ValueError(f"{aid}: attempt is already settled ({attempt.phase})")
                 try:
+                    if attempt.selector_server_held:
+                        _release_selector_server(run, attempt)
                     _teardown_attempt_jobs(run, attempt)
-                except (_Paused, ops.SpecError) as exc:
+                except (_Paused, ops.SpecError, ClientError, OSError, ValueError) as exc:
                     attempt.note = _sweep_error(exc, plan.credentials)
                     _save(run, attempt)
                     raise ValueError(f"{aid}: {attempt.note}") from None
@@ -993,6 +1119,23 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
             rows = _write_rows(root, plan)
         return rows
 
+
+
+def _selector_credentials(plan: Plan, profile: Path | None, secrets_file: Path | None) -> tuple[str, ...]:
+    env = dict(os.environ)
+    if profile:
+        env.update(read_env_file(profile))
+    if secrets_file:
+        env.update(read_file(secrets_file))
+    blocks = []
+    if plan.config.selector and plan.config.selector.inference:
+        blocks.append(plan.config.selector.inference)
+    for cell in plan.cells:
+        blocks.append(cell.spec.inference)
+        blocks.extend(role.inference for role in cell.spec.roles().values() if role.inference)
+    secrets = [env[block.key_env] for block in blocks
+               if block.key_env and env.get(block.key_env, '').strip()]
+    return (*plan.credentials, *secrets, *(secret.strip() for secret in secrets))
 
 def execute(plan: Plan, root: Path, *, profile: Path | None = None, secrets_file: Path | None = None,
             say: Callable[[str], None] = print) -> list[dict]:
@@ -1015,7 +1158,18 @@ def execute(plan: Plan, root: Path, *, profile: Path | None = None, secrets_file
             saved = {"id": secrets.token_hex(4), "fingerprint": plan.fingerprint,
                      "cells": [cell.describe() for cell in plan.cells]}
             write_json(manifest, saved)
-        return _schedule(plan, root, saved["id"], profile, secrets_file, say)
+        credentials = _selector_credentials(plan, profile, secrets_file) if plan.config.selector else plan.credentials
+        try:
+            rows = _schedule(plan, root, saved["id"], profile, secrets_file, say)
+            if plan.config.selector:
+                try:
+                    _run_selector(plan, root, rows, say, profile=profile, secrets_file=secrets_file)
+                except (OSError, TypeError, ValueError, httpx.HTTPError, ops.SpecError, ClientError) as exc:
+                    raise ValueError(_sweep_error(exc, credentials)) from None
+            return rows
+        finally:
+            if plan.config.selector:
+                _release_selector_servers(plan, root, credentials=credentials)
 
 
 def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secrets_file: Path | None,
@@ -1074,3 +1228,269 @@ def _schedule(plan: Plan, root: Path, sweep_id: str, profile: Path | None, secre
         finally:
             stop.set()
     return _write_rows(root, plan)
+
+
+def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str], None], *, profile: Path | None = None, secrets_file: Path | None = None) -> None:
+    """Select verified solo candidates once all requested cells have settled."""
+    from legion import export, ladder
+    from legion.selector import select
+
+    cfg = plan.config.selector
+    solo_cells, team_cells = _selector_cells(cfg, plan.cells)
+    by_cell = {row['cell']: row for row in rows}
+    if any(by_cell[c.key]['status'] != 'completed' for c in solo_cells):
+        say('selector: selected solo cells are incomplete; selection skipped')
+        return
+    if any(by_cell[c.key]['status'] != 'completed' for c in team_cells):
+        say('selector: team cells are incomplete; computing Select@N only')
+        team_cells = []
+    def paths(cells):
+        selected = []
+        for cell in cells:
+            relative = by_cell[cell.key]['selected_attempt']
+            directory = export.safe_dir(root, relative) if isinstance(relative, str) else None
+            if directory is None:
+                raise ValueError(f'selector: unsafe or missing selected attempt {relative!r}')
+            selected.append(directory)
+        return selected
+    solo_rows = ladder.load_paths(paths(solo_cells), selector_artifacts=cfg.artifact)
+    first = solo_cells[0].spec
+    roles = list(first.roles().values())
+    if len(roles) != 1:
+        raise ValueError('selector: solo cell must contain one role')
+    role = roles[0]
+    model = cfg.model or role.model or first.model
+    inference = cfg.inference or role.inference or first.inference
+    for cell in solo_cells[1:]:
+        other_roles = list(cell.spec.roles().values())
+        if len(other_roles) != 1:
+            raise ValueError('selector: solo cell must contain one role')
+        other = other_roles[0]
+        if (cfg.model is None and (other.model or cell.spec.model) != model or
+                cfg.inference is None and (other.inference or cell.spec.inference) != inference):
+            raise ValueError('selector: solo cells disagree on model/inference; set selector overrides')
+    # Prefer what the controller actually resolved, including a probed context window.
+    recorded = [row.get('_selector_config') for row in solo_rows]
+    if inference.hf_jobs is None and recorded and all(recorded):
+        resolved = [(value[0], Inference.model_validate(value[1])) for value in recorded]
+        if cfg.model is None and any(value[0] != resolved[0][0] for value in resolved):
+            raise ValueError('selector: solo runs disagree on resolved model; set selector.model')
+        if cfg.inference is None and any(value[1] != resolved[0][1] for value in resolved):
+            raise ValueError('selector: solo runs disagree on resolved inference; set selector.inference')
+        if cfg.model is None:
+            model = resolved[0][0]
+        if cfg.inference is None:
+            inference = resolved[0][1]
+    cache = root / cfg.cache
+    if not cache.resolve().is_relative_to(root.resolve()) or cache.is_symlink():
+        raise ValueError('selector.cache must be inside the sweep root without symlinks')
+    env = dict(os.environ)
+    if profile:
+        env.update(read_env_file(profile))
+    if secrets_file:
+        env.update(read_file(secrets_file))
+    team_rows = ladder.load_paths(paths(team_cells), selector_artifacts=cfg.artifact) if team_cells else None
+    grouped = defaultdict(list)
+    if team_rows is None:
+        for run in ladder._runs(solo_rows, 1.0, selection=True):
+            grouped[run['task']].append(run)
+    def calculate(options):
+        if team_rows is not None:
+            return ladder.score(team_rows, solo_rows, size=cfg.size, seed=cfg.seed, selector=options)
+        return select(grouped, [{'task': task} for task in sorted(grouped)], 1,
+                      size=cfg.size, seed=cfg.seed, **options)
+    options = {'model': model, 'inference': inference, 'cache': cache, 'draws': cfg.draws, 'env': env}
+    from legion.selector import cache_config, cache_inference
+
+    # A complete cache needs no endpoint or credentials, regardless of provider.
+    if cache.is_file() and cache.stat().st_size > 0:
+        cached_model, cached_inference = cache_config(cache)
+        comparable = inference.model_copy(update={'context_window': cached_inference.context_window}) if inference.context_window is None else inference
+        if cached_model == model and cache_inference(cached_inference, model) == cache_inference(comparable, model):
+            try:
+                calculate({'cache': cache, 'draws': cfg.draws, 'offline': True})
+            except ValueError as exc:
+                if 'missing selector draw' not in str(exc):
+                    raise
+                inference = comparable
+                options['inference'] = inference
+            else:
+                say(f'selector cache: {cache}')
+                return
+    if inference.hf_jobs and not inference.urls:
+        from legion.selector_config import from_types
+
+        held = [path for path in paths(solo_cells) if _load(path).selector_server_held]
+        live = []
+        for path in held:
+            api = _client(path)
+            value = from_types(api.swarm(path.name)['spec'])
+            if value is None:
+                raise ValueError('selector: a retained solo server lacks resolved inference')
+            ready = {item.get('url') for item in api.servers(path.name) if item.get('state') == 'ready'}
+            urls = [url for url in value[1].endpoints if url in ready]
+            if urls:
+                live.append((value[0], value[1].model_copy(update={'urls': urls})))
+        if cfg.model is None and any(value[0] != model for value in live):
+            raise ValueError('selector: managed solo runs disagree on resolved model')
+        live = [value for value in live if value[0] == model]
+        def without_window(block):
+            return cache_inference(block.model_copy(update={'context_window': None}))
+        if cfg.inference is None and any(without_window(value[1]) != without_window(inference) for value in live):
+            raise ValueError('selector: managed solo runs disagree on resolved inference')
+        if cfg.inference is not None:
+            live = [value for value in live if without_window(value[1]) == without_window(inference)]
+        if live:
+            if any(without_window(value[1]) != without_window(live[0][1]) for value in live[1:]):
+                raise ValueError('selector: managed solo runs disagree on resolved inference')
+            urls = list(dict.fromkeys(url for _, block in live for url in block.endpoints))
+            windows = [block.context_window for _, block in live if block.context_window is not None]
+            if inference.context_window is not None:
+                windows.append(inference.context_window)
+            resolved = live[0][1].model_copy(update={'urls': urls, 'context_window': min(windows) if windows else None})
+            options['inference'] = resolved
+            calculate(options)
+        else:
+            with _standalone_selector_server(root, model, inference, first.namespace, env, say) as resolved:
+                options['inference'] = resolved
+                calculate(options)
+    else:
+        calculate(options)
+    say(f'selector cache: {root / cfg.cache}')
+
+
+@contextmanager
+def _standalone_selector_server(root: Path, model: str, inference: Inference, namespace: str,
+                                env: dict[str, str], say: Callable[[str], None]):
+    """Start a selector-only HF Jobs server, also reattaching after a driver restart."""
+    from legion.controller.servers import Servers
+
+    swarm = 'selector-' + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:12]
+    spec = SwarmSpec.model_validate({
+        'swarm': swarm, 'compute': {'kind': 'local'}, 'namespace': namespace,
+        'inference': inference.unpinned().model_dump(mode='json'),
+        'types': {'selector': {'harness': 'harbor', 'harbor': {'task': {}, 'config': {}},
+                               'model': model, 'replicas': 1}},
+    })
+    servers = Servers(env, label='serve')
+    started = False
+    failed = False
+    try:
+        def poll():
+            servers.tick()
+            return [row.model_dump(mode='json') for row in servers.status(swarm)]
+        try:
+            initial = servers.start(spec)
+            started = any(r.job_id for r in initial)
+            rows = ops.wait_servers(spec, [r.model_dump(mode='json') for r in initial], poll, say)
+        except ops.SpecError as exc:
+            raise ValueError('; '.join(exc.lines)) from None
+        urls = [r['url'] for r in rows if r.get('url')]
+        if not urls:
+            raise ValueError('selector managed server did not provide an endpoint')
+        yield inference.model_copy(update={'urls': urls})
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            deadline = time.monotonic() + _TEARDOWN_TIMEOUT
+            while True:
+                servers.stop(swarm)
+                remaining = servers._jobs(swarm, spec)
+                if remaining == [] or (remaining is None and not started):
+                    break
+                if remaining is None or time.monotonic() >= deadline:
+                    raise ValueError(f'selector managed server cleanup not confirmed; inspect HF Jobs with serve={swarm}')
+                time.sleep(1)
+        except Exception:
+            if started or not failed:
+                raise
+
+
+
+def _stop_managed_direct(run: Path, attempt: Attempt) -> None:
+    """Reattach and cancel managed HF Jobs when the controller cannot be reached."""
+    from legion import export
+    from legion.controller.servers import Servers
+
+    env = dict(os.environ)
+    for name in ('cluster.env', 'run.env'):
+        if path := export.safe_file(run, name):
+            env.update(export.parse_env(path, strict=False))
+    path = export.safe_file(run, 'experiment/spec.yaml')
+    if path is None:
+        raise ValueError(f'{run}: cannot reconcile managed servers without the staged spec')
+    original = Spec.model_validate(substitute(_yaml(path), env))
+    types = {}
+    for name, role in original.roles().items():
+        block = role.inference or original.inference
+        if block.hf_jobs is not None:
+            types[name] = {'harness': 'harbor', 'harbor': {'task': {}, 'config': {}},
+                           'model': role.model or original.model, 'inference': block.unpinned().model_dump(mode='json'),
+                           'replicas': 1}
+    if not types:
+        raise ValueError(f'{run}: staged spec has no managed server configuration')
+    spec = SwarmSpec.model_validate({'swarm': run.name, 'compute': {'kind': 'local'},
+                                    'namespace': original.namespace, 'types': types})
+    servers = Servers(env, label='swarm')
+    if not servers.reattach([spec]):
+        raise ValueError(f'{run}: could not list managed servers for cleanup')
+    deadline = time.monotonic() + _TEARDOWN_TIMEOUT
+    while True:
+        servers.stop(run.name)
+        remaining = servers._jobs(run.name, spec)
+        if remaining == []:
+            break
+        if remaining is None or time.monotonic() >= deadline:
+            raise ValueError(f'{run}: managed server cancellation not confirmed; inspect HF Jobs')
+        time.sleep(1)
+    attempt.selector_servers_cancelled = sorted(set(attempt.selector_servers_cancelled) | set(attempt.selector_server_jobs))
+    attempt.selector_server_held = False
+    _save(run, attempt)
+
+def _release_selector_server(run: Path, attempt: Attempt) -> None:
+    """Cancel a retained server, keeping its controller if cancellation is uncertain."""
+    api = _client(run)
+    if not api.env.get('LEGION_URL'):
+        _stop_managed_direct(run, attempt)
+        _teardown_attempt_jobs(run, attempt)
+        return
+    try:
+        before = api.servers(run.name)
+        expected = set(attempt.selector_server_jobs) | {r['job_id'] for r in before if r.get('job_id')}
+        stopped = api.stop_servers(run.name)
+        after = api.servers(run.name)
+    except ClientError as exc:
+        if exc.status is not None:
+            raise
+        _stop_managed_direct(run, attempt)
+        _teardown_attempt_jobs(run, attempt)
+        return
+    terminal = {r['job_id'] for r in after if r.get('job_id') and
+                r.get('stage') in ('COMPLETED', 'CANCELED', 'ERROR', 'DELETED')}
+    confirmed = set(attempt.selector_servers_cancelled) | set(stopped.get('cancelled') or []) | terminal
+    if expected - confirmed:
+        raise ValueError('managed server cancellation was not confirmed; controller retained for retry')
+    attempt.selector_servers_cancelled = sorted(confirmed)
+    _save(run, attempt)  # A failed controller shutdown must not lose confirmed cancellations.
+    ops.down(api, run.name)
+    attempt.selector_server_held = False
+    _save(run, attempt)
+
+
+def _release_selector_servers(plan: Plan, root: Path, *, credentials: tuple[str, ...] = ()) -> None:
+    """Release retained managed servers before shutting down their controllers."""
+    failures = []
+    for cell in plan.cells:
+        for path in _attempts(root, cell):
+            run = path.parent
+            attempt = _load(run)
+            if not attempt.selector_server_held or (attempt.phase in _OPEN and not attempt.drained):
+                continue  # In-flight attempts retain their servers for resume or explicit abandon.
+            try:
+                _release_selector_server(run, attempt)
+            except (ClientError, ops.SpecError, OSError, ValueError) as exc:
+                failures.append(f'{run.name}: {_sweep_error(exc, (*plan.credentials, *credentials))}')
+    if failures:
+        raise ValueError('selector server cleanup failed; resume sweep to retry: ' + '; '.join(failures))
