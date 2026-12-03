@@ -96,3 +96,105 @@ attempts() { jq -r --arg arm "$1" 'select(.status == "completed" and (.axes.arm 
 uv run legion results --vote task --k 4 $(attempts solo-)
 uv run legion results --vote run --k 4 $(attempts team4)
 ```
+
+## Token-matched comparison
+
+`sweep-ladder.yaml` runs `team4` and 16 independent one-shot solo arms on the same 200 numeric
+problems (3,400 runs). Set separate model names and endpoints for the team and solo. Each solo has
+one agent, no board or tools, a 32,768-token loop cap and a 2,048-token final allowance. Seeds are
+independent runs, not fixed RNG seeds. `sweep-solo-forced.yaml` runs `solo-forced`, one agent
+re-prompted on each turn to check its work until the output cap or 90-minute deadline. It has a
+separate 2,048-token final allowance. All three arms default to thinking off. Token matching depends
+on provider-reported usage; deadlines, early failures and unused final allowance can prevent an
+exact match. Check realized usage and completion before comparing results.
+
+### Phase 1: smoke test
+
+On GPU nodes, serve the base and swarm checkpoint separately with the same sampling settings. Download
+`v01.08/step-285` from its accessible bucket to an absolute path on shared storage visible to GPU
+nodes. Set `SWARM_CHECKPOINT` to that directory; the team job mounts it read-only inside Pyxis and
+uses the same path as its served model name. The bucket location and credentials depend on the
+deployment. Use a path without commas or colons, which delimit Pyxis mounts. Submit from the
+repository root (the distinct ports also work if Slurm places both jobs on the same node):
+
+```sh
+export GPU_PARTITION=hopper-b300
+export SWARM_CHECKPOINT=/shared/path/to/v01.08/step-285
+PORT=8000 sbatch -p "$GPU_PARTITION" experiments/aops-math/serve-team.sbatch
+PORT=8001 VLLM_PARSER_ARGS="--enable-auto-tool-choice --tool-call-parser qwen3_coder" \
+  sbatch -p "$GPU_PARTITION" --time=8:00:00 scripts/slurm/serve-vllm.sbatch Qwen/Qwen3.5-9B \
+  --language-model-only --default-chat-template-kwargs '{"enable_thinking": false}' \
+  --override-generation-config '{"temperature": 1.0, "top_p": 1.0, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}'
+```
+
+Wait for each server to be ready and use its allocated node's address. Set the two reachable
+endpoints and bucket for your cluster. Create a 10-problem, five-arm smoke configuration outside
+the experiment directory and keep it for resuming that sweep. Use a separate output root from the
+full run. The profile and secrets are as in the Sweep section above.
+
+```sh
+export TEAM_MODEL="$SWARM_CHECKPOINT" SOLO_MODEL=Qwen/Qwen3.5-9B
+export TEAM_SERVER_URL=http://team-host:8000/v1 SOLO_SERVER_URL=http://solo-host:8001/v1
+export BUCKET_ID=namespace/private-bucket
+mkdir -p runs
+uv run python - <<'PYSMOKE'
+from pathlib import Path
+import yaml
+from legion.models import load_spec_yaml
+p = Path('experiments/aops-math')
+s = load_spec_yaml((p / 'sweep-ladder.yaml').read_text())
+s['spec'] = str((p / 'spec.yaml').resolve())
+s['matrix']['arm'] = {k: v for k, v in s['matrix']['arm'].items()
+                      if k in {'team4', 'solo-s1', 'solo-s2', 'solo-s3', 'solo-s4'}}
+s['matrix']['problem'] = dict(list(s['matrix']['problem'].items())[:10])
+Path('runs/sweep-smoke.yaml').write_text(yaml.safe_dump(s, sort_keys=False))
+PYSMOKE
+uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --plan
+uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --secrets secrets.env --root runs/aops-smoke
+```
+
+### Phase 2: full numeric sweep
+
+Using the same environment and servers, plan and launch the full sweep. Re-run the same command to
+resume; don't change the inputs of an existing sweep root.
+
+```sh
+uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --plan
+uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --secrets secrets.env --root runs/aops-ladder
+```
+
+### Phase 3: budget-forced solo
+
+Export the full sweep after it completes. The run total repeats on every trial row, so take one
+selected completed `team4` run total per problem. The following checks for all 200 known totals and
+sets the main-loop cap to the rounded team mean less the maximum 2,048-token final allowance. The
+final allowance is a cap, not guaranteed usage; compare realized total output afterwards. For a
+per-problem match, copy `sweep-solo-forced.yaml` and add each problem's own `loop.while.agent_output_tokens`
+override from its selected team run total (again accounting for the separate final allowance).
+
+```sh
+uv run legion export runs/aops-ladder --bucket "hf://buckets/$BUCKET_ID" --out runs/aops-export &&
+SOLO_FORCED_OUTPUT_BUDGET=$(uv run python - <<'PY'
+import json
+from pathlib import Path
+values = {}
+for line in Path('runs/aops-export/index.jsonl').read_text().splitlines():
+    row = json.loads(line)
+    axes = row.get('axes') or {}
+    if axes.get('arm') == 'team4' and row.get('selected') and row.get('status') == 'completed':
+        tokens = (row.get('tokens') or {}).get('output')
+        if tokens is not None:
+            values[axes['problem']] = tokens
+if len(values) != 200:
+    raise SystemExit('Expected 200 completed team4 problems with known output totals')
+print(max(1, round(sum(values.values()) / len(values)) - 2048))
+PY
+) &&
+export SOLO_FORCED_OUTPUT_BUDGET &&
+echo "Main-loop token budget: $SOLO_FORCED_OUTPUT_BUDGET" &&
+uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --plan &&
+uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --secrets secrets.env --root runs/aops-forced
+```
+
+Without the override the main-loop cap is 65,536. `limits.run_timeout_seconds: 6000` leaves time
+beyond the 90-minute loop for the final turn. The sweep timeout also allows for Slurm queueing.
