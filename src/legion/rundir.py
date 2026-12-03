@@ -37,10 +37,15 @@ from pathlib import Path
 from string import Template
 from typing import Any
 
+import yaml
 from huggingface_hub.utils import HfHubHTTPError
+from pydantic import ValidationError
 
 from legion.buckets import bucket_url, resolve_bucket_id
 from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
+from legion.secrets_file import SecretsFileError, read_file
+from legion.speccli import Spec, resolve, validation_lines
+from legion.specmerge import _overlay
 from legion.specrender import _RUNTIME, _VAR, read_env_file, substitute
 from legion.world.protocol import ADMIN_TOKEN_ENV
 
@@ -884,12 +889,11 @@ def _bash_values(sf: Path, env: Mapping[str, str]) -> dict[str, str]:
 
 def init(run_dir: str | Path, experiment: str | Path | None = None, *,
          secrets_file: str | Path | None = None, profile: str | Path | None = None,
-         env: Mapping[str, str] = os.environ) -> InitReport:
+         env: Mapping[str, str] = os.environ, overrides: dict | None = None) -> InitReport:
     """`legion init`: create what RUN_DIR is missing (logs/, hosts/, the experiment copy, the
     cluster profile's copy cluster.env, run.env with per-run tokens; `secrets_file` fills
     run.env keys), then run every check. Raises ValueError when there is nothing to copy from."""
     from legion.ops import SpecError, check_spec, read_spec, role_lines
-    from legion.secrets_file import SecretsFileError, read_file
 
     rep = InitReport()
     d = Path(run_dir)
@@ -907,13 +911,101 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     except Exception as e:  # noqa: BLE001 - unreadable or broken YAML: the spec check says so
         rep.checks.append(Check("spec", False, f"{spec_file}: {' '.join(str(e).split())}"))
         return rep
-    data = board_url_default(data if isinstance(data, dict) else {})
+    if not isinstance(data, dict):
+        rep.checks.append(Check("spec", False, f"{spec_file}: spec must be a mapping"))
+        return rep
+    if overrides:
+        if isinstance(data.get("compute"), str) and isinstance(overrides.get("compute"), dict):
+            data["compute"] = {"kind": data["compute"]}
+        data = _overlay(data, overrides, delete_none=False)
+    merged_data = data
+    data = board_url_default(data)
     fill: dict[str, str] = {}
     if secrets_file:
         try:
             fill = read_file(secrets_file)
         except SecretsFileError as e:
             rep.checks.append(Check("secrets file", False, str(e)))
+    # Check override types and merged-model invariants before touching run.env or provisioning.
+    if overrides:
+        model = Spec if "task" in data else SwarmSpec
+        cluster_values = read_env_file(d / CLUSTER_ENV) if (d / CLUSTER_ENV).is_file() else {}
+        run_values = read_env_file(d / RUN_ENV) if (d / RUN_ENV).is_file() else {}
+        values = {**env, **cluster_values, **fill, **run_values}
+        problems: list[str] = []
+        checked_paths: set[str] = set()
+
+        def check_values(node, prefix=""):
+            for key, value in node.items():
+                path = f"{prefix}.{key}" if prefix else key
+                if isinstance(value, dict) and value:
+                    check_values(value, path)
+                    continue
+                found = resolve(path, model)
+                if found is None:
+                    continue
+                try:
+                    substitute(value, values)
+                    checked_paths.add(path)
+                except ValueError:
+                    pass  # Missing placeholders are handled by the normal init checks.
+
+        check_values(overrides)
+        try:
+            resolved_data = substitute(data, values)
+            complete = True
+        except ValueError:
+            # Fill each unset required placeholder with a non-numeric marker. Values
+            # used as both ${NAME} and ${NAME:-default} must still be accounted for.
+            marker = "__LEGION_UNSET_PLACEHOLDER__"
+            missing: set[str] = set()
+
+            def collect_missing(node):
+                if isinstance(node, str):
+                    for match in _VAR.finditer(node):
+                        name, default = match.groups()
+                        if name and name not in _RUNTIME and default is None and name not in values:
+                            missing.add(name)
+                elif isinstance(node, dict):
+                    for child in node.values():
+                        collect_missing(child)
+                elif isinstance(node, list):
+                    for child in node:
+                        collect_missing(child)
+
+            collect_missing(data)
+            try:
+                resolved_data = substitute(data, {**dict.fromkeys(missing, marker), **values})
+            except ValueError:
+                resolved_data = None  # Leave unresolved cases to the regular init checks.
+            complete = False
+        def contains_marker(value):
+            if isinstance(value, str):
+                return marker in value
+            if isinstance(value, dict):
+                return any(contains_marker(child) for child in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(contains_marker(child) for child in value)
+            return False
+
+        try:
+            if resolved_data is not None:
+                model.model_validate(resolved_data)
+        except ValidationError as error:
+            if complete:
+                problems.extend(validation_lines(error, model, str(spec_file)))
+            else:
+                for item in error.errors():
+                    path = ".".join(str(part) for part in item["loc"])
+                    if (not contains_marker(item.get("input")) and
+                            any(path == key or path.startswith(key + ".") for key in checked_paths)):
+                        problems.append(f"--{path}: {item['msg']}")
+        if problems:
+            for secret in fill.values():
+                if secret:
+                    problems = [line.replace(secret, "[REDACTED]") for line in problems]
+            rep.checks.append(Check("spec", False, "invalid spec overrides", problems))
+            return rep
     derived: dict[str, str] = {}
     m = _VAR.fullmatch(str((data.get("world") or {}).get("dir") or ""))
     if experiment and m and m[1] and m[2] and not Path(m[2]).is_absolute() \
@@ -951,8 +1043,11 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
             values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}
     rep.checks.append(check_tokens(data, read_env_file(d / RUN_ENV)))
     try:
-        spec = read_spec(str(spec_file), env_files)
+        spec = read_spec(str(spec_file), env_files, overrides=overrides)
         _, warnings = check_spec(spec, str(spec_file))
+        if overrides:
+            spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
+            rep.notes.append(f"updated {spec_file} with CLI overrides")
     except SpecError as e:
         rep.checks += [Check("spec", False, f"{spec_file} does not load with {RUN_ENV}",
                              [*e.done.get("warnings", []), *e.lines]),
