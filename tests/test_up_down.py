@@ -248,8 +248,8 @@ class FakeHf:
         return SimpleNamespace(status=SimpleNamespace(stage=self.jobs[job_id]))
 
 
-def test_hf_jobs_launch_starts_the_controller_job_and_release_cancels_it(
-        tmp_path, monkeypatch, store):
+def test_hf_jobs_launch_starts_the_controller_job_and_release_or_delete_cancels_it(
+        tmp_path, monkeypatch, store, tick):
     log: list[str] = []
     hf = FakeHf(log)
     monkeypatch.setattr(ops, "_hf_api", lambda env: hf)
@@ -270,9 +270,25 @@ def test_hf_jobs_launch_starts_the_controller_job_and_release_cancels_it(
     assert kw["env"]["LEGION_STATE_URL"] == "hf://buckets/ns/legion/controller/legion"
 
     log.clear()
-    out = ops.stop(api, "demo", release=True)  # an HF Job URL: the group's controller ends
-    assert log == ["checkpoint", "cancel_job job1 ns"]
-    assert out["down"] == {"checkpoint": 1, "ended": ["group legion's controller job"]}
+    hf.jobs["other"] = "RUNNING"  # another run's controller in the same (default) group
+    cancel, hf.cancel_job = hf.cancel_job, lambda **kw: None  # a cancel that does not take
+    monkeypatch.setattr(ops, "STOP_WAIT_S", 0)
+    with pytest.raises(SpecError, match="hf jobs cancel job1"):  # never reported as ended
+        ops.stop(api, "demo", release=True)
+    hf.cancel_job = cancel
+    log.clear()
+    out = ops.stop(api, "demo", release=True)  # the job LEGION_URL names ends, not the group's
+    assert log == ["checkpoint", "cancel_job job1 ns"] and hf.jobs["other"] == "RUNNING"
+    assert out["down"] == {"checkpoint": 1, "ended": ["controller job job1"]}
+
+    hf.jobs["job1"] = "RUNNING"  # `legion launch` resumed it (the fake keeps the job id)
+    log.clear()
+    monkeypatch.setattr(ops, "_sleep", lambda s: tick())  # the controller drops the swarm
+    res = runner.invoke(cli.app, ["stop", "demo", "--delete", "--yes"],
+                        env={**env, "LEGION_URL": api.env["LEGION_URL"]})
+    assert res.exit_code == 0, res.output
+    assert log == ["checkpoint", "cancel_job job1 ns"] and store.get_swarm("demo") is None
+    assert "ended controller job job1" in res.output and "released" not in res.output
 
 
 def test_a_controller_with_no_job_a_local_one_or_one_with_other_swarms_is_kept(api, tmp_path, store, clock):
