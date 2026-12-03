@@ -8,7 +8,7 @@ from pydantic import ValidationError
 import legion.harbor
 from legion.controller.jobs import HubJobsClient
 from legion.controller.reconcile import reconcile
-from legion.harbor.config import Config, reasoning_effort
+from legion.harbor.config import HOST_ALIASES, Config, reasoning_effort
 from legion.harbor.resources import for_backend
 from legion.harbor.spec import Spec, compile_spec, substitute
 from legion.models import SwarmSpec, load_spec_yaml, loop_refusals
@@ -941,5 +941,17 @@ def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
     Spec.load(tmp_path / "spec.yaml", env={})
     data["compute"] = "local"  # sandboxes cannot reach this machine
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
-    with pytest.raises(ValueError, match=r"resources.gateway needs a sandbox backend \(e2b, hf-sandbox\) on compute hf-jobs"):
+    with pytest.raises(ValueError, match=r"resources.gateway with a sandbox backend \(e2b, hf-sandbox\) needs compute hf-jobs"):
+        Spec.load(tmp_path / "spec.yaml", env={})
+    # docker and podman containers reach it on their own machine, on any compute
+    for backend, host in HOST_ALIASES.items():
+        data["environment"] = {"backend": backend}
+        (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+        resources = Spec.load(tmp_path / "spec.yaml", env={}).resources
+        assert resources["world"]["transport"] == "gateway"
+        assert for_backend(resources, backend)["gateway"] == {"host": host}
+    # a model only the Trial resolves (a task's own service): the worker's gateway cannot call it
+    data["inference"] = {"urls": ["http://model:8003/v1"], "preflight": False}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="gateway with inference preflight: false"):
         Spec.load(tmp_path / "spec.yaml", env={})
