@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from legion import cli, results
+from legion import cli, comparison, evidence, results
+from legion.cli import app
 from legion.results import Outcome
 
 SPEC = """\
@@ -658,3 +659,102 @@ def test_local_event_directory_symlink_is_not_read(tmp_path):
         'total_tokens': {'m': usage}}}))
     (bundle / 'events').symlink_to(outside, target_is_directory=True)
     assert results.load(bundle).agent('a').tokens is None
+
+
+def test_load_includes_recorded_derived_latency(tmp_path):
+    root = local_bundle(tmp_path, [(1, ['a'], 'drained')], workers={'w0': 0})
+    (root / 'latency.json').write_text('{"latency_s": 2.5}')
+    assert results.load(root).latency_s == 2.5
+
+
+def test_compare_export_summaries_and_cli(tmp_path):
+    paths = []
+    for arm, answer, seconds in [('solo', 0, 4), ('team', 1, 2)]:
+        rows = [{'job': arm, 'task': 'task', 'trial': 't1', 'agent': 'a', 'reward': answer,
+                 'tokens': {'output': 10, 'total_input': 5}, 'latency_complete': True,
+                 'latency_s': seconds, 'axes': {}}]
+        path = tmp_path / arm
+        path.mkdir()
+        (path / 'summary.json').write_text(json.dumps(evidence.summarize(rows)))
+        paths.append(path)
+    data = comparison.compare(paths, baseline='solo')
+    assert data['arms']['team']['accuracy']['mean'] == 1
+    assert data['pairwise'][0]['accuracy']['delta'] == 1
+    assert data['pairwise'][0]['speedup']['mean'] == 2
+    result = CliRunner().invoke(app, ['results', *map(str, paths), '--baseline', 'solo', '--json'])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)['pairwise'][0]['speedup']['mean'] == 2
+    result = CliRunner().invoke(app, ['results', '--arm', f'base={paths[0]}', '--arm', f'candidate={paths[1]}'])
+    assert result.exit_code == 0, result.output
+    assert 'Accuracy (95% CI)' in result.output
+
+
+def test_baseline_orientation_and_unmatched_tasks(tmp_path):
+    rows = []
+    for arm, task, reward, seconds in [('team', 'x', 1, 2), ('team', 'y', 1, 2), ('team', 'w', 1, 2),
+                                       ('solo', 'x', 0, 4), ('solo', 'z', 0, 4)]:
+        rows.append({'job': f'{arm}-{task}', 'task': task, 'trial': 't1', 'agent': 'a',
+                     'reward': reward, 'latency_complete': True, 'latency_s': seconds,
+                     'tokens': {'output': 5, 'total_input': 5}, 'axes': {'arm': arm}})
+    summary = evidence.summarize(rows)
+    (tmp_path / 'summary.json').write_text(json.dumps(summary))
+    data = comparison.compare([tmp_path], baseline='team')
+    pair = data['pairwise'][0]
+    assert pair['baseline'] == 'team' and pair['arm'] == 'solo'
+    assert pair['accuracy']['delta'] == -1 and pair['accuracy']['tasks'] == 1
+    assert pair['latency']['delta'] == -2 and pair['speedup']['mean'] == .5
+    assert (pair['paired_tasks'], pair['baseline_only_tasks'], pair['arm_only_tasks']) == (1, 2, 1)
+    result = CliRunner().invoke(app, ['results', str(tmp_path), '--baseline', 'team'])
+    assert result.exit_code == 0, result.output
+    assert 'solo vs team: speedup 0.50' in result.output
+    assert 'paired tasks 1' in result.output and 'unmatched solo 1, team 2' in result.output
+
+
+@pytest.mark.parametrize('doc', [None, {}, [], [1], 'bad'])
+def test_invalid_summary_is_rejected(tmp_path, doc):
+    (tmp_path / 'summary.json').write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match='unknown summary format'):
+        comparison.compare([tmp_path])
+
+
+def test_relative_export_paths_have_arm_names(tmp_path, monkeypatch):
+    rows = [{'job': 'job', 'task': 'x', 'trial': 't', 'agent': 'a', 'reward': 1,
+             'latency_complete': True, 'latency_s': 1}]
+    (tmp_path / 'summary.json').write_text(json.dumps(evidence.summarize(rows)))
+    (tmp_path / 'index.jsonl').write_text('')
+    monkeypatch.chdir(tmp_path)
+    for path in ('.', 'summary.json', 'index.jsonl'):
+        data = comparison.compare([Path(path)])
+        assert list(data['arms']) == [tmp_path.name]
+
+
+@pytest.mark.parametrize('flags', [
+    ['--arm', ' =x'], ['--arm', 'x=  '], ['--baseline', ''],
+    ['--selector-draws', '2'], ['--selector-seed', '4'], ['--selector-artifact', '/proof'],
+    ['--vote', '2', '--vote', '2'],
+])
+def test_comparison_rejects_invalid_options(tmp_path, flags):
+    rows = [{'job': 'job', 'task': 'x', 'trial': 't', 'agent': 'a', 'reward': 1}]
+    (tmp_path / 'summary.json').write_text(json.dumps(evidence.summarize(rows)))
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    result = CliRunner().invoke(app, ['results', str(tmp_path), *flags])
+    assert result.exit_code != 0
+
+
+def test_single_run_rejects_selection_flags_and_latency_symlink(tmp_path):
+    root = local_bundle(tmp_path, [(1, ['a'], 'drained')], workers={'w0': 0})
+    secret = tmp_path / 'outside.json'
+    secret.write_text('{"latency_s": 42}')
+    (root / 'latency.json').symlink_to(secret)
+    assert results.load(root).latency_s is None
+    for flags in (['--selector-draws', '2'], ['--selector-artifact', '/proof'], ['--baseline', '']):
+        assert CliRunner().invoke(app, ['results', str(root), *flags]).exit_code != 0
+
+
+def test_comparison_text_handles_speedup_overflow(tmp_path):
+    rows = [{'job': arm, 'task': 'x', 'trial': 't', 'agent': 'a', 'reward': 1,
+             'latency_complete': True, 'latency_s': seconds, 'axes': {'arm': arm}}
+            for arm, seconds in [('large', 1e308), ('small', 1e-308)]]
+    (tmp_path / 'summary.json').write_text(json.dumps(evidence.summarize(rows)))
+    result = CliRunner().invoke(app, ['results', str(tmp_path), '--baseline', 'large'])
+    assert result.exit_code == 0, result.output

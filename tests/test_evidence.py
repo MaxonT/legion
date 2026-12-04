@@ -1,0 +1,441 @@
+import json
+
+import httpx
+import pytest
+import respx
+from typer.testing import CliRunner
+
+from legion import comparison, evidence, export, latency
+from legion.cli import app
+from legion.evidence import load_paths
+from legion.selector import select
+from tests.evidence_helpers import make_two_agent_bundle, row
+from tests.test_export import T0, jsonl, pi_entries, pi_session, trial_result, write
+
+
+def test_non_numeric_runs_do_not_require_an_answer(tmp_path):
+    bundle = make_two_agent_bundle(tmp_path, answers=False)
+    rows = evidence.load_paths([bundle])
+    runs = evidence.runs(rows, 1.0)
+    assert len(runs) == 1
+    assert all(answer is None for answer, _ in runs[0]['votes'])
+
+
+def test_summary_groups_arms_and_rerates(tmp_path):
+    sources = []
+    for arm, output in [('solo', 5), ('team', 10)]:
+        bucket = tmp_path / arm
+        trial = bucket / 'agent/agent-001/harness/results' / f'{arm}-agent-001-t1'
+        trial_result(trial, trial.name)
+        session = bucket / 'agent/agent-001/harness/sessions/s.jsonl'
+        write(session, json.dumps({'type': 'message', 'timestamp': '2026-11-30T01:00:02.000Z',
+                                   'message': {'role': 'assistant', 'usage': {'input': 100, 'output': output},
+                                               'content': []}}) + '\n')
+        sources.append(export.Source(arm, bucket=bucket, axes={'arm': arm}))
+    out = tmp_path / 'out'
+    rows = export.export(sources, out, export.Secrets(shell=False), workers=1,
+                         prefill_rate=100, decode_rate=10)
+    result = json.loads((out / 'summary.json').read_text())
+    assert result['format'] == 'legion-summary/1'
+    assert result['rates'] == {'prefill_rate': 100, 'decode_rate': 10}
+    assert set(result['arms']) == {'solo', 'team'}
+    assert all(row['latency_complete'] for row in rows)
+    assert result['arms']['solo']['latency_s']['mean'] == 1.5
+    assert result['arms']['team']['latency_s']['mean'] == 2
+    loaded = evidence.load_paths([out / 'summary.json'])
+    rerated = evidence.rerate(loaded, prefill_rate=200, decode_rate=20)
+    assert evidence.summarize(rerated, prefill_rate=200, decode_rate=20)['arms']['solo']['latency_s']['mean'] == .75
+
+
+def test_sweep_axes_are_preserved(tmp_path):
+    root = tmp_path / 'sweep'
+    make_two_agent_bundle(root / 'cell', answers=False)
+    row = {'status': 'completed', 'selected_attempt': 'cell', 'axes': {'arm': 'team'},
+           'attempts': [{'run': 'cell', 'attempt_id': 'cell', 'status': 'completed'}]}
+    (root / 'rows.jsonl').write_text(json.dumps(row) + '\n')
+    runs = evidence.runs(evidence.load_paths([root]), 1.0)
+    assert runs[0]['axes']['arm'] == 'team'
+
+
+def test_results_votes_and_cached_selection(tmp_path):
+    sources = []
+    for name, reward in [('a', 1), ('b', 0)]:
+        bucket = tmp_path / name
+        trial = bucket / 'agent/agent-001/harness/results' / f'{name}-agent-001-t1'
+        trial_result(trial, trial.name, reward=reward)
+        write(trial / 'artifacts/app/answer.txt', name)
+        write(trial / 'artifacts/app/proof.md', f'proof {name}')
+        sources.append(export.Source(name, bucket=bucket))
+    out = tmp_path / 'out'
+    export.export(sources, out, export.Secrets(shell=False), workers=1)
+    rows = evidence.load_paths([out], selector_artifacts=['/app/proof.md'])
+    cache = tmp_path / 'selector.jsonl'
+    with respx.mock:
+        respx.post('http://test/v1/chat/completions').mock(return_value=httpx.Response(200, json={
+            'choices': [{'message': {'content': '1'}}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 2}}))
+        select(evidence.runs(rows, 1.0, selection=True), sizes=[2], model='m', url='http://test/v1', cache=cache, seed=7)
+    result = CliRunner().invoke(app, ['results', str(out), '--vote', '2', '--select', '2',
+                                       '--selector-cache', str(cache), '--selector-seed', '7',
+                                       '--selector-artifact', '/app/proof.md', '--json'])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert set(data['arms']) == {'out', 'out Vote@2', 'out Select@2'}
+    assert data['arms']['out Vote@2']['accuracy']['mean'] == .5
+
+
+def test_export_pipeline_and_job_path(tmp_path):
+    bucket = tmp_path / 'bucket'
+    trial = bucket / 'agent/a/harness/results/t1'
+    trial_result(trial, 't1', reward=1)
+    doc = json.loads((trial / 'result.json').read_text())
+    doc['agent_result'] = {'n_input_tokens': 10, 'n_output_tokens': 5}
+    (trial / 'result.json').write_text(json.dumps(doc))
+    write(trial / 'verifier/grade.json', json.dumps({'submission': '2'}))
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('harmless'))
+    out = tmp_path / 'out'
+    export.export([export.Source('myrun', bucket=bucket)], out, export.Secrets(shell=False))
+    rows = load_paths([out])
+    assert rows[0]['answer'] == '2'
+    assert rows[0]['_new_prefill'] == 10
+    assert rows[0]['latency_s'] is not None
+    with pytest.raises(ValueError, match='overlapping'):
+        load_paths([out, out / 'myrun'])
+
+
+def test_raw_team_replays_board_and_sessions(tmp_path):
+    root = tmp_path / 'run'
+    root.mkdir()
+    (root / 'run.json').write_text(json.dumps({
+        'swarm': 'r', 'started_at': '2026-11-27T10:00:00+00:00',
+        'ended_at': '2026-11-27T11:00:00+00:00', 'stop_reason': 'idle',
+        'spec': {'types': {'agent': {'replicas': 2, 'harbor': {'config': {'task': {}}}}}},
+        'agents': [{'name': a, 'worker': 'w0', 'type': 'agent'} for a in ('lead', 'peer')],
+        'workers': [{'id': 'w0', 'crashes': 0}]}))
+    message = {'id': 7, 'channel_id': 1, 'seq': 1, 'sender': {'external_id': 'lead'},
+               'thread_id': None, 'created_at': T0 + 6, 'body': 'done'}
+    sessions = {
+        'lead': pi_entries(('call', 5, 10, 500, [])),
+        'peer': pi_entries(('call', 2, 10, 50, [('r', 'legion-tool message_board.read',
+                 json.dumps({'messages': [message]}), 7, 100)]), ('call', 8, 10, 50, []))}
+    summaries = []
+    for name, entries in sessions.items():
+        home = root / 'agents/_harbor' / name
+        trial = home / 'trials/t1'
+        (trial / 'verifier').mkdir(parents=True)
+        (trial / 'result.json').write_text(json.dumps({'task_name': 'task',
+            'verifier_result': {'rewards': {'reward': 1}},
+            'agent_result': {'n_input_tokens': 10, 'n_output_tokens': 50}}))
+        (trial / 'verifier/grade.json').write_text(json.dumps({'submission': 'yes'}))
+        session = jsonl(home / 'pi/sessions/s.jsonl', entries)
+        summaries.append(latency.summarize(name, 'pi', session.parent, '*.jsonl'))
+    board = jsonl(root / 'agents/_harbor/_worker/resources/message_board/board.jsonl',
+                  [{'channel_id': 1, 'message': message}])
+    expected = latency.derive(summaries, latency.Board(board))['latency_s']
+    assert expected > latency.derive(summaries)['latency_s']
+    rows = load_paths([root])
+    assert rows[0]['latency_s'] == expected
+    with board.open('a') as f:
+        f.write('bad json\n')
+    rows = load_paths([root])
+    assert all(r['latency_s'] is None and r['new_prefill'] is None for r in rows)
+
+
+def test_sweep_selected_attempt_and_invalid_rows(tmp_path):
+    root = tmp_path / 'sweep'
+    make_two_agent_bundle(root / 'cell')
+    row_data = {'status': 'completed', 'selected_attempt': 'cell',
+                'attempts': [{'run': 'cell', 'attempt_id': 'cell', 'status': 'completed'}]}
+    index = root / 'rows.jsonl'
+    index.write_text(json.dumps(row_data))
+    assert len(load_paths([root])) == 2
+    for doc in [
+        '{broken',
+        json.dumps({'status': 'pending', 'selected_attempt': None, 'attempts': []}),
+        json.dumps({**row_data, 'status': 'running'}),
+        json.dumps({**row_data, 'selected_attempt': '../outside',
+                    'attempts': [{'run': '../outside', 'attempt_id': 'cell', 'status': 'completed'}]}),
+        json.dumps({**row_data, 'selected_attempt': 'missing',
+                    'attempts': [{'run': 'missing', 'attempt_id': 'cell', 'status': 'completed'}]}),
+    ]:
+        index.write_text(doc)
+        with pytest.raises(ValueError):
+            load_paths([root])
+
+
+def test_empty_sources_and_unrepresented_agents_are_incomplete(tmp_path):
+    folder = tmp_path / 'out'
+    job = folder / 'job'
+    job.mkdir(parents=True)
+    index = folder / 'index.jsonl'
+    index.write_text(json.dumps(row('job', 'x', 'yes', 1, 10, 0)) + '\n')
+    (job / 'latency.json').write_text(json.dumps({'latency_s': 0, 'board': False,
+                                                  'missing_sessions': [], 'skipped': {}}))
+    record = job / 'latency.jsonl'
+    header = {'format': 'legion-latency/1', 'agent': 'a', 'skipped': 0, 'sources': {}}
+    record.write_text(json.dumps(header) + '\n')
+    assert load_paths([folder])[0]['latency_s'] is None
+    header['sources'] = {'s.jsonl': 1}
+    extra = {**header, 'agent': 'unrepresented'}
+    record.write_text(json.dumps(header) + '\n' + json.dumps(extra) + '\n')
+    assert load_paths([folder])[0]['latency_s'] is None
+    (job / 'latency.json').write_text('[]')
+    with pytest.raises(ValueError, match='must be an object'):
+        load_paths([folder])
+
+
+def test_removed_agents_suppress_raw_latency(tmp_path):
+    bundle = make_two_agent_bundle(tmp_path)
+    doc = json.loads((bundle / 'run.json').read_text())
+    doc['removed_agents'] = [{'name': 'old'}]
+    (bundle / 'run.json').write_text(json.dumps(doc))
+    (bundle / 'latency.json').write_text(json.dumps({'latency_s': 1, 'board': True}))
+    headers = [{'format': 'legion-latency/1', 'agent': a, 'sources': {'s': 1}} for a in ('a', 'b')]
+    (bundle / 'latency.jsonl').write_text('\n'.join(json.dumps(h) for h in headers))
+    rows = load_paths([bundle])
+    assert all(r['latency_s'] is None and r['_new_prefill'] is None for r in rows)
+
+
+def test_prebuilt_raw_empty_sources_are_not_latency(tmp_path):
+    bundle = make_two_agent_bundle(tmp_path)
+    (bundle / 'latency.json').write_text(json.dumps({'latency_s': 0, 'board': True}))
+    headers = [{'format': 'legion-latency/1', 'agent': a, 'sources': {}} for a in ('a', 'b')]
+    (bundle / 'latency.jsonl').write_text('\n'.join(json.dumps(h) for h in headers))
+    rows = load_paths([bundle])
+    assert all(r['latency_s'] is None and r['_new_prefill'] is None for r in rows)
+
+
+def test_single_valid_bundle_with_unrelated_run_json(tmp_path):
+    make_two_agent_bundle(tmp_path)
+    unrelated = tmp_path / '.legion' / 'viewer' / 'run.json'
+    unrelated.parent.mkdir()
+    unrelated.write_text('{}')
+    assert len(load_paths([tmp_path])) == 2
+
+
+
+def test_mixed_arm_comparison_and_axis_grouping(tmp_path):
+    rows = []
+    for task in ('x', 'y'):
+        for arm, latency_s, correct in [('solo', 4, 0), ('team', 2, 1)]:
+            rows.append({'job': f'{arm}-{task}', 'task': task, 'trial': 't1', 'agent': 'a',
+                         'reward': correct, 'latency_complete': True, 'new_prefill': 10,
+                         'latency_s': latency_s, 'tokens': {'output': 8, 'total_input': 2},
+                         'axes': {'variant': arm}})
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    result = comparison.compare([tmp_path], group_by='axes.variant', baseline='solo')
+    assert set(result['arms']) == {'solo', 'team'}
+    assert result['arms']['team']['accuracy']['ci95'] == [1, 1]
+    assert result['arms']['team']['latency_s']['ci95'] == [2, 2]
+    assert result['pairwise'][0]['accuracy']['delta'] == 1
+    assert result['pairwise'][0]['speedup']['mean'] == 2
+    assert [r['task'] for r in result['per_task']] == ['x', 'y']
+    with pytest.raises(ValueError, match='no .* axis'):
+        comparison.compare([tmp_path], group_by='missing')
+
+
+def test_latest_trial_selected_for_each_agent():
+    old = row('job', 'task', 'old', 0, 10, 1)
+    current = {**old, 'trial': 't2', 'answer': None, 'reward': 1}
+    result = evidence.runs([current, old], 1.0)
+    assert result[0]['votes'] == [(None, True)]
+
+
+@pytest.mark.parametrize('bad', ['running', 'missing_task', 'failed'])
+def test_incomplete_jobs_do_not_contribute_metrics(bad):
+    first = {'job': 'one', 'task': 'x', 'agent': 'a', 'trial': 't1', 'reward': 1,
+             'tokens': {'output': 20, 'total_input': 10}, 'latency_s': 4, 'latency_complete': True}
+    second = {**first, 'agent': 'b'}
+    if bad == 'running':
+        first['status'] = 'running'
+    elif bad == 'missing_task':
+        second['task'] = None
+    else:
+        second['agent_outcome'] = 'harness_error'
+    data = evidence.summarize([first, second])
+    arm = data['arms']['default']
+    assert arm['accuracy']['mean'] is None
+    assert arm['accuracy']['tasks'] == 0
+    assert arm['latency_s']['tasks'] == 0
+    assert arm['tokens']['output_mean'] is None
+
+
+def test_rerate_spawned_helper_and_reject_unsafe_or_corrupt_files(tmp_path):
+    root = tmp_path / 'out'
+    job = root / 'job'
+    job.mkdir(parents=True)
+    index = root / 'index.jsonl'
+    index.write_text('')
+    rows = [{'_source': str(index), 'job': 'job', 'agent': a, 'trial': f't-{a}', 'latency_complete': True}
+            for a in ('a', 'b')]
+    lines = []
+    for agent, parent in [('a', None), ('b', None), ('child', 'a')]:
+        lines += [{'format': latency.FORMAT, 'agent': agent, 'parent': parent, 'sources': {'s': 1}},
+                  {'type': 'call', 'ts': 1, 'new': 100, 'out': 10}]
+    (job / 'latency.json').write_text(json.dumps({'latency_s': 2, 'board': True}))
+    (job / 'latency.jsonl').write_text(''.join(json.dumps(line) + '\n' for line in lines))
+    board = job / 't-a/artifacts/legion/board.jsonl'
+    write(board, '')
+    rerated = evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    assert all(r['latency_s'] == 2 for r in rerated)
+    board.write_text('not json\n')
+    with pytest.raises(ValueError, match='board evidence is malformed'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    board.unlink()
+    outside = tmp_path / 'outside'
+    outside.write_text('')
+    board.symlink_to(outside)
+    with pytest.raises(ValueError, match='board evidence is missing'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    board.unlink()
+    write(board, '')
+    (job / 'latency.json').write_text('[]')
+    with pytest.raises(ValueError, match='metadata must be an object'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+    (job / 'latency.json').unlink()
+    (job / 'latency.json').symlink_to(outside)
+    with pytest.raises(ValueError, match='evidence is missing'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+
+
+def test_export_summary_is_atomic_on_failure(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise ValueError('summary failed')
+    monkeypatch.setattr(evidence, 'summarize', fail)
+    out = tmp_path / 'out'
+    with pytest.raises(ValueError, match='summary failed'):
+        export.export([export.Source('empty')], out, export.Secrets(shell=False))
+    assert not (out / 'index.jsonl').exists()
+    assert not (out / 'summary.json').exists()
+
+
+def test_export_and_rerate_trialless_spawned_helper(tmp_path):
+    bucket = tmp_path / 'bucket'
+    trial = bucket / 'agent/a/harness/results/t1'
+    trial_result(trial, 't1')
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / 'agent/child/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / 'agent/child/sessions/child.jsonl', json.dumps({
+        'type': 'custom', 'customType': 'session_started',
+        'timestamp': '2026-11-30T01:00:00.000Z', 'data': {'parent': 'a'}}) + '\n')
+    write(bucket / '_workers/w0/resources/message_board/board.jsonl', '')
+    out = tmp_path / 'out'
+    rows = export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False))
+    assert rows[0]['latency_complete'] is True
+    loaded = evidence.load_paths([out])
+    assert evidence.rerate(loaded, prefill_rate=100, decode_rate=10)[0]['latency_complete'] is True
+
+
+def test_no_phantom_vote_arms_and_stable_sampling(tmp_path):
+    rows = []
+    for i in range(16):
+        rows.append({'job': f'j{i:02}', 'run': f'j{i:02}', 'agent': 'a', 'trial': 't', 'task': 'x',
+                     'answer': 'yes' if i < 8 else 'no', 'reward': int(i < 8),
+                     'latency_complete': True, 'new_prefill': 10, 'latency_s': 1})
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    first = comparison.compare([tmp_path], vote=[8, 20])
+    assert set(first['arms']) == {tmp_path.name, f'{tmp_path.name} Vote@8'}
+    index.write_text(''.join(json.dumps(r) + '\n' for r in reversed(rows)))
+    second = comparison.compare([tmp_path], vote=[8])
+    assert first['arms'][f'{tmp_path.name} Vote@8']['accuracy'] == second['arms'][f'{tmp_path.name} Vote@8']['accuracy']
+    with pytest.raises(ValueError, match='no eligible solo runs'):
+        comparison.compare([tmp_path], vote=[20])
+    team = [{**rows[0], 'job': 'team', 'agent': agent} for agent in ('a', 'b')]
+    index.write_text(''.join(json.dumps(r) + '\n' for r in team))
+    with pytest.raises(ValueError, match='no eligible solo runs'):
+        comparison.compare([tmp_path], vote=[2])
+
+
+def test_export_summary_scrub_check_removes_index(tmp_path, monkeypatch):
+    secrets = export.Secrets(shell=False)
+    original = type(secrets.scrubber).found
+    def found(scrubber, path):
+        return path.name == 'summary.json' or original(scrubber, path)
+    monkeypatch.setattr(type(secrets.scrubber), 'found', found)
+    out = tmp_path / 'out'
+    with pytest.raises(ValueError, match='secrets remain'):
+        export.export([export.Source('empty')], out, secrets)
+    assert not (out / 'index.jsonl').exists()
+    assert not (out / 'summary.json').exists()
+
+
+def test_empty_job_with_sessions_is_not_latency_complete(tmp_path):
+    bucket = tmp_path / 'bucket'
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    out = tmp_path / 'out'
+    rows = export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False))
+    assert rows[0]['trial'] is None
+    assert rows[0]['latency_complete'] is False
+    assert rows[0]['new_prefill'] is None
+
+
+def test_rerate_rejects_symlinked_job_folder(tmp_path):
+    root = tmp_path / 'out'
+    root.mkdir()
+    index = root / 'index.jsonl'
+    index.write_text('')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (root / 'job').symlink_to(outside, target_is_directory=True)
+    rows = [{'_source': str(index), 'job': 'job', 'agent': 'a', 'trial': 't', 'latency_complete': True}]
+    with pytest.raises(ValueError, match='evidence is missing'):
+        evidence.rerate(rows, prefill_rate=100, decode_rate=10)
+
+
+def test_team_only_selection_has_no_eligible_arm(tmp_path):
+    rows = [{**row('team', 'x', name, 1, 10, 1), 'agent': name,
+             'latency_complete': False, 'new_prefill': None} for name in ('a', 'b')]
+    (tmp_path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    with pytest.raises(ValueError, match='no eligible solo runs'):
+        comparison.compare([tmp_path], select=[2], selector_cache=tmp_path / 'missing')
+
+
+def test_trialless_unparented_agent_is_incomplete_in_export_and_rerate(tmp_path):
+    bucket = tmp_path / 'bucket'
+    trial_result(bucket / 'agent/a/harness/results/t1', 't1')
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / 'agent/orphan/harness/sessions/s.jsonl', pi_session('safe'))
+    write(bucket / '_workers/w0/resources/message_board/board.jsonl', '')
+    out = tmp_path / 'out'
+    rows = export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False))
+    assert rows[0]['latency_complete'] is False
+    assert rows[0]['new_prefill'] is None
+    loaded = evidence.load_paths([out])
+    rerated = evidence.rerate(loaded, prefill_rate=100, decode_rate=10)
+    assert rerated[0]['latency_complete'] is False
+    assert rerated[0]['latency_s'] is None
+
+
+@respx.mock
+def test_vote_is_invariant_to_selector_seed(tmp_path):
+    rows = [{'job': f'j{i:02}', 'run': f'j{i:02}', 'agent': 'a', 'trial': 't', 'task': 'x',
+             'answer': 'yes' if i < 8 else 'no', 'reward': int(i < 8),
+             'tokens': {'output': 5, 'total_input': 10},
+             'latency_complete': False, 'new_prefill': None} for i in range(16)]
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    spec = tmp_path / 'selector.yaml'
+    spec.write_text('''name: run
+compute: slurm
+bucket_id: example/sweep
+task:
+  repo: https://huggingface.co/datasets/example/tasks
+  selector: sample
+  revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+model: test-model
+inference:
+  urls: [http://test/v1]
+''')
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '1'}}],
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})
+    results = []
+    for seed in (1, 7):
+        result = CliRunner().invoke(app, ['results', str(index), '--vote', '8', '--select', '8',
+                                         '--selector-spec', str(spec), '--selector-draws', '1',
+                                         '--selector-seed', str(seed), '--json'])
+        assert result.exit_code == 0, result.output
+        results.append(json.loads(result.output)['arms'][f'{tmp_path.name} Vote@8']['accuracy'])
+    assert results[0] == results[1]
+    assert route.call_count == 2
