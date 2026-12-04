@@ -41,6 +41,7 @@ from threading import Lock
 from typing import Any
 
 import yaml
+from harbor.utils.env import is_sensitive_env_key
 from huggingface_hub.utils import HfHubHTTPError
 from pydantic import ValidationError
 
@@ -48,9 +49,9 @@ from legion.buckets import bucket_url, resolve_bucket_id
 from legion.hub_retry import HubCooldown, HubStopped, retry, retry_delay, transient
 from legion.hub_retry import _chain as _causes
 from legion.models import CommsSpec, SwarmSpec, board_url_default, load_spec_yaml, max_workers
+from legion.profiles import overlay
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import Spec, resolve, validation_lines
-from legion.specmerge import _overlay
 from legion.specrender import _RUNTIME, _VAR, read_env_file, substitute
 from legion.world.protocol import ADMIN_TOKEN_ENV
 
@@ -1097,9 +1098,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
         rep.checks.append(Check("spec", False, f"{spec_file}: spec must be a mapping"))
         return rep
     if overrides:
-        if isinstance(data.get("compute"), str) and isinstance(overrides.get("compute"), dict):
-            data["compute"] = {"kind": data["compute"]}
-        data = _overlay(data, overrides, delete_none=False)
+        data = overlay(data, overrides)
     merged_data = data
     data = board_url_default(data)
     fill: dict[str, str] = {}
@@ -1188,6 +1187,11 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                     problems = [line.replace(secret, "[REDACTED]") for line in problems]
             rep.checks.append(Check("spec", False, "invalid spec overrides", problems))
             return rep
+    def persist_overrides():
+        if overrides:
+            spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
+            rep.notes.append(f"updated {spec_file} with spec overrides")
+
     derived: dict[str, str] = {}
     m = _VAR.fullmatch(str((data.get("world") or {}).get("dir") or ""))
     if experiment and m and m[1] and m[2] and not Path(m[2]).is_absolute() \
@@ -1215,6 +1219,20 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                 rep.checks.append(Check("secrets file", False, str(e) if isinstance(e, RuntimeError)
                                         else f"{sf}: sourcing it with bash failed ({type(e).__name__})"))
     values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # the jobs' order
+    compute = data.get("compute")
+    kind = compute.get("kind") if isinstance(compute, dict) else compute
+    try:
+        kind = substitute(kind, {**env, **values})
+    except ValueError:
+        kind = None  # The normal spec check reports an unset compute placeholder.
+    if kind == "slurm" and "VENV" not in values and (venv := env.get("VENV")):
+        if "'" in venv or venv.splitlines() != [venv]:
+            rep.checks.append(Check("venv", False, "VENV cannot contain a quote or line break; set it in run.env"))
+        else:
+            with (d / RUN_ENV).open("a", encoding="utf-8") as handle:
+                handle.write(f"# Slurm job environment, captured from the driver\nVENV={_quote(venv)}\n")
+            rep.created.append(f"{RUN_ENV} VENV (from environment)")
+            values["VENV"] = venv
     space = (data.get("comms") or {}).get("board") == "space"
     if space:  # before the spec loads: it reads BOARD_URL
         # Provisioning may address the same explicitly named Space from multiple cells.
@@ -1239,10 +1257,20 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     try:
         spec = read_spec(str(spec_file), env_files, overrides=overrides, task_cache=cache)
         _, warnings = check_spec(spec, str(spec_file))
-        if overrides:
-            spec_file.write_text(yaml.safe_dump(merged_data, sort_keys=False), encoding="utf-8")
-            rep.notes.append(f"updated {spec_file} with CLI overrides")
     except SpecError as e:
+        # A missing template value can be supplied in run.env on the next init. Do not
+        # persist even on that path if Harbor would reject a secret-named worker env key.
+        workers = [data.get("workers")]
+        agents = data.get("agents")
+        roles = agents.get("roles") if isinstance(agents, dict) else None
+        if isinstance(roles, dict):
+            workers.extend(role.get("workers") for role in roles.values() if isinstance(role, dict))
+        env_maps = [worker.get("env") for worker in workers if isinstance(worker, dict)]
+        unsafe_env = ("task" in data and any(is_sensitive_env_key(k) for env_map in env_maps
+                                            if isinstance(env_map, dict) for k in env_map if isinstance(k, str)))
+        if (not unsafe_env and len(e.lines) == 1
+                and e.lines[0].startswith(f"{spec_file}: unset variables without a default:")):
+            persist_overrides()
         rep.checks += [Check("spec", False, f"{spec_file} does not load with {RUN_ENV}",
                              [*e.done.get("warnings", []), *e.lines]),
                        *(Check(n, None, "skipped: needs the spec") for n in
@@ -1250,6 +1278,7 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
                        check_venv({**env, **values})]
         _note_unused(fill, read, rep)
         return rep
+    persist_overrides()
     # secrets known once compiled (a Harbor resource's default token_env, an inference key whose
     # name is a ${VAR}): their lines too
     def key(ts) -> str | None:

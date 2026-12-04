@@ -59,8 +59,8 @@ choose **Fine-grained** and create the following credentials for mini-swarm:
 
 The examples omit `namespace`: infrastructure uses `HF_TOKEN`'s personal account and router
 requests use the inference key's default billing account, with no bill-to header. Examples
-that deploy board Spaces require a fresh per-run `BOARD_SPACE`; a bare name uses `HF_TOKEN`'s
-account. For `hf_jobs` model servers, the inference key also needs read access to that personal
+that deploy board Spaces require a fresh per-run `--resources.message_board.space_id`; a bare name uses
+`HF_TOKEN`'s account. For `hf_jobs` model servers, the inference key also needs read access to that personal
 namespace for the jobs proxy. Org billing is [optional](docs/billing.md#optional-org-billing).
 Export the two separately scoped token values in the shell where you launch Legion:
 
@@ -87,17 +87,17 @@ This example uses paid CPU Basic sandboxes and model inference. See the
 Then launch and watch the run:
 
 ```sh
-export RUN_NAME="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
-export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/team.yaml
-uv run legion status "$RUN_NAME"
+run_name="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+uv run legion launch experiments/mini-swarm/team.yaml --name "$run_name" \
+  --resources.message_board.space_id "$run_name"
+uv run legion status "$run_name"
 ```
 
 The example prompts the agents automatically and ends when its loop finishes and
 all agents are idle. To stop early:
 
 ```sh
-uv run legion stop "$RUN_NAME" --delete --yes
+uv run legion stop "$run_name" --delete --yes
 ```
 
 Keep those values when resuming this run; choose a fresh pair for each independent run.
@@ -199,7 +199,7 @@ invocation, and shared resources.
 
 ### Spec overrides and inspection
 
-Spec fields can be supplied on `launch`, `init`, `update`, and `serve` as dotted flags.
+Spec fields can be supplied on `launch`, `init`, `update`, `serve`, and `sweep` as dotted flags.
 Overrides replace values before environment placeholders are expanded. For example:
 
 ```sh
@@ -212,5 +212,49 @@ uv run legion spec schema loop.final --json
 `--dry-run` prints JSON even without `--json`; remove both flags to launch. `legion init RUN_DIR --from FOLDER` accepts the
 same overrides and saves them in the run's spec. Repeat a list flag to add values;
 boolean flags accept `--flag`, `--no-flag`, or an explicit value. Add `--swarm` to `spec schema`
-to inspect the raw swarm contract. Cluster profiles and
-secrets remain in their env files.
+to inspect the raw swarm contract.
+
+### Cluster profiles
+
+Store reusable spec settings in `~/.config/legion/profiles/hfc-slurm.yaml`:
+
+```yaml
+compute:
+  kind: slurm
+  partition: hopper-cpu
+bucket_id: my-namespace/my-bucket
+```
+
+For HF Jobs, `~/.config/legion/profiles/hf-jobs.yaml` might contain:
+
+```yaml
+compute:
+  kind: hf-jobs
+bucket_id: my-namespace/my-bucket
+```
+
+Pass `--profile hfc-slurm` or a YAML path to `launch`, `init`, `update`, `serve`, or
+`sweep`. A YAML profile overlays the spec; dotted CLI flags take precedence. `init` saves the
+merged settings in the copied run spec. `sweep` applies its `overrides:` before the profile
+and its matrix settings after it.
+For example, preview a Slurm run and an HF Jobs run without starting either:
+
+```sh
+uv run legion launch experiments/aops-math/spec.yaml --profile hfc-slurm --dry-run --json \
+  --inference.urls http://model-host:8000/v1 --task.selector math-1e0f5b785c687e40
+uv run legion launch experiments/mini-swarm/team.yaml --resources.message_board.space_id example-board \
+  --profile hf-jobs --dry-run --json
+```
+
+Set `XDG_CONFIG_HOME` or `LEGION_CONFIG_DIR`
+to relocate the profile directory. Existing `--profile cluster.env` files remain supported
+and provide environment variables for placeholders and Slurm scripts. Do not put credentials
+in YAML: use a mode-600 `secrets.env` with `init --secrets` or `sweep --secrets`. For export,
+`--profile` supplies the bucket when `--bucket` is omitted. Profile loading is explicit.
+
+Slurm jobs require `VENV`. With a YAML profile, export it in the driver's shell: `init`
+copies it into `run.env` for Slurm jobs when neither run nor cluster configuration already
+sets it. Export `SLURM_PARTITION`, or set `CTL_PARTITION` and `WORLD_PARTITION`, for the
+controller and world jobs. The spec's `compute.partition` controls worker jobs; it does not
+select the controller or world partition. An env profile can supply these machine settings
+instead; see [Slurm setup](docs/slurm.md).

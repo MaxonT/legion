@@ -28,8 +28,8 @@ verifier is the exact grader alone, offline, so they need no key. A structured t
 
 - podman or docker (`environment.backend` in the spec). On the HF cluster: a CPU node with
   `scripts/slurm/podman-node.sh` (see docs/open-models.md, "On the HF cluster").
-- A vLLM-compatible server for `MODEL` with tool calling on. Sampling is set on the server. The spec disables
-  thinking by default. Set `REASONING_EFFORT=on` with a serving configuration that supports thinking. For
+- A vLLM-compatible server for the configured model with tool calling on. Sampling is set on the server. The spec disables
+  thinking by default. Pass `--inference.reasoning_effort on` with a serving configuration that supports thinking. For
   Qwen3.5-9B, thinking off, on a GPU node (`VLLM_PARSER_ARGS` keeps the tool-call flags and leaves out the script's
   default `--reasoning-parser`; keep presence penalty at 0: higher values break tool calls):
 
@@ -67,14 +67,20 @@ One agent alone (spec.yaml with 1 agent, no board, no `team.md` and no tools) ru
 `sweep.yaml` runs [`legion sweep`](../../docs/sweeps.md) over 5 arms × the 200 numeric problems of
 `subsets/numeric_tasks.jsonl` (1000 runs): `solo-s1` to `solo-s4` (one agent, 4 seeds) and `team4` (spec.yaml as
 is). Every cell is spec.yaml plus the Slurm overrides and `until_from: first_turn`, so a run queued on Slurm keeps its
-30 minutes. Serve the model as above, then run the sweep driver on a CPU node with the cluster profile (it sets
-`SLURM_PARTITION`) and the secrets of a [single Slurm run](../../docs/slurm.md). `HF_TOKEN` must be able to read the
-dataset. Running the same command again resumes the sweep:
+30 minutes. Serve the model as above, then run the sweep driver on a CPU node with a [YAML cluster profile](../../README.md#cluster-profiles) and the secrets of a [single Slurm run](../../docs/slurm.md). `HF_TOKEN` must be able to read the
+dataset. The YAML profile provides the worker partition and bucket. Slurm also requires `VENV`;
+export it in the driver's environment and each attempt's init saves it to `run.env` unless already set.
+Export `SLURM_PARTITION` for controller and world jobs
+(or set `CTL_PARTITION` and `WORLD_PARTITION`). Alternatively, `--profile cluster.env`
+supplies the machine settings and placeholders. To resume a sweep, keep its original profile and inputs.
+Running the same command again resumes the sweep:
 
 ```sh
-export VLLM_URL=http://<vllm node>:8000/v1 BUCKET_ID=<namespace>/<private bucket>
-uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --plan
-uv run legion sweep experiments/aops-math/sweep.yaml --profile cluster.env --secrets secrets.env --root runs/aops-math
+uv run legion sweep experiments/aops-math/sweep.yaml --profile hfc-slurm --plan \
+  --inference.urls http://vllm-host:8000/v1
+uv run legion sweep experiments/aops-math/sweep.yaml --profile hfc-slurm --secrets secrets.env \
+  --root runs/aops-math \
+  --inference.urls http://vllm-host:8000/v1
 ```
 
 Score it with `legion results --vote --k 4` ([majority vote](../../docs/results.md#majority-vote)) from each agent's
@@ -119,9 +125,9 @@ deployment. Use a path without commas or colons, which delimit Pyxis mounts. Sub
 repository root (the distinct ports also work if Slurm places both jobs on the same node):
 
 ```sh
-export GPU_PARTITION=hopper-b300
-export SWARM_CHECKPOINT=/shared/path/to/v01.08/step-285
-PORT=8000 sbatch -p "$GPU_PARTITION" experiments/aops-math/serve-team.sbatch
+GPU_PARTITION=hopper-b300
+SWARM_CHECKPOINT=/shared/path/to/v01.08/step-285
+SWARM_CHECKPOINT="$SWARM_CHECKPOINT" PORT=8000 sbatch -p "$GPU_PARTITION" experiments/aops-math/serve-team.sbatch
 PORT=8001 VLLM_PARSER_ARGS="--enable-auto-tool-choice --tool-call-parser qwen3_coder" \
   sbatch -p "$GPU_PARTITION" --time=8:00:00 scripts/slurm/serve-vllm.sbatch Qwen/Qwen3.5-9B \
   --language-model-only --default-chat-template-kwargs '{"enable_thinking": false}' \
@@ -129,14 +135,17 @@ PORT=8001 VLLM_PARSER_ARGS="--enable-auto-tool-choice --tool-call-parser qwen3_c
 ```
 
 Wait for each server to be ready and use its allocated node's address. Set the two reachable
-endpoints and bucket for your cluster. Create a 10-problem, five-arm smoke configuration outside
+endpoints and set `BUCKET_ID` to the bucket in the YAML profile for export. Create a 10-problem, five-arm smoke configuration outside
 the experiment directory and keep it for resuming that sweep. Use a separate output root from the
-full run. The profile and secrets are as in the Sweep section above.
+full run. The profile and secrets are as in the Sweep section above. Team and solo models and endpoints differ,
+so these matrix-specific values are passed through the environment rather than one shared CLI override.
 
 ```sh
-export TEAM_MODEL="$SWARM_CHECKPOINT" SOLO_MODEL=Qwen/Qwen3.5-9B
-export TEAM_SERVER_URL=http://team-host:8000/v1 SOLO_SERVER_URL=http://solo-host:8001/v1
-export BUCKET_ID=namespace/private-bucket
+TEAM_MODEL="$SWARM_CHECKPOINT"
+SOLO_MODEL=Qwen/Qwen3.5-9B
+TEAM_SERVER_URL=http://team-host:8000/v1
+SOLO_SERVER_URL=http://solo-host:8001/v1
+BUCKET_ID=namespace/private-bucket
 mkdir -p runs
 uv run python - <<'PYSMOKE'
 from pathlib import Path
@@ -150,18 +159,22 @@ s['matrix']['arm'] = {k: v for k, v in s['matrix']['arm'].items()
 s['matrix']['problem'] = dict(list(s['matrix']['problem'].items())[:10])
 Path('runs/sweep-smoke.yaml').write_text(yaml.safe_dump(s, sort_keys=False))
 PYSMOKE
-uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --plan
-uv run legion sweep runs/sweep-smoke.yaml --profile cluster.env --secrets secrets.env --root runs/aops-smoke
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep runs/sweep-smoke.yaml --profile hfc-slurm --plan
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep runs/sweep-smoke.yaml --profile hfc-slurm --secrets secrets.env --root runs/aops-smoke
 ```
 
 ### Phase 2: full numeric sweep
 
-Using the same environment and servers, plan and launch the full sweep. Re-run the same command to
+Using the same shell variables and servers, plan and launch the full sweep. Re-run the same command to
 resume; don't change the inputs of an existing sweep root.
 
 ```sh
-uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --plan
-uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile cluster.env --secrets secrets.env --root runs/aops-ladder
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile hfc-slurm --plan
+TEAM_MODEL="$TEAM_MODEL" SOLO_MODEL="$SOLO_MODEL" TEAM_SERVER_URL="$TEAM_SERVER_URL" \
+  SOLO_SERVER_URL="$SOLO_SERVER_URL" uv run legion sweep experiments/aops-math/sweep-ladder.yaml --profile hfc-slurm --secrets secrets.env --root runs/aops-ladder
 ```
 
 ### Phase 3: budget-forced solo
@@ -191,10 +204,14 @@ if len(values) != 200:
 print(max(1, round(sum(values.values()) / len(values)) - 2048))
 PY
 ) &&
-export SOLO_FORCED_OUTPUT_BUDGET &&
 echo "Main-loop token budget: $SOLO_FORCED_OUTPUT_BUDGET" &&
-uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --plan &&
-uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile cluster.env --secrets secrets.env --root runs/aops-forced
+uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile hfc-slurm \
+  --model "$SOLO_MODEL" \
+  --inference.urls "$SOLO_SERVER_URL" --loop.while.agent_output_tokens "$SOLO_FORCED_OUTPUT_BUDGET" --plan &&
+uv run legion sweep experiments/aops-math/sweep-solo-forced.yaml --profile hfc-slurm \
+  --model "$SOLO_MODEL" \
+  --inference.urls "$SOLO_SERVER_URL" --loop.while.agent_output_tokens "$SOLO_FORCED_OUTPUT_BUDGET" \
+  --secrets secrets.env --root runs/aops-forced
 ```
 
 Without the override the main-loop cap is 65,536. `limits.run_timeout_seconds: 6000` leaves time

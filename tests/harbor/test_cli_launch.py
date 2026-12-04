@@ -5,6 +5,7 @@ folders are refused, and `legion init` warns of them and writes the compiled sec
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -162,17 +163,17 @@ def test_launch_resume_and_update_on_a_harbor_spec(tmp_path, monkeypatch, app, s
     assert store.get_swarm("crew")["spec"].types["agent"].harbor.task == h.task
 
 
-def experiment_spec(monkeypatch, pins, name, rev, env=None):
+def experiment_spec(monkeypatch, pins, name, rev, env=None, overrides=None):
     """An experiments/ folder's spec (or an absolute folder's, or a spec file in one) as `legion
     launch` reads it, the task pin faked."""
     pins[rev] = "a" * 40
-    for key in ("RUN_NAME", "BUCKET_ID"):
+    for key in ("BUCKET_ID",):
         monkeypatch.delenv(key, raising=False)
     for key, value in (env or {}).items():
         monkeypatch.setenv(key, value)
     path = EXPERIMENTS / name
     path = path / "spec.yaml" if path.is_dir() else path
-    swarm = read_spec(str(path))
+    swarm = read_spec(str(path), overrides=overrides)
     # no refusals, no warnings but board rules a sandbox run cannot enforce (pybot's)
     assert set(check_spec(swarm, str(path))[1]) <= {UNENFORCED}
     assert all(ts.harbor.task["task"]["git_commit_id"] == "a" * 40 for ts in swarm.types.values())
@@ -262,8 +263,6 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     assert ts.secrets == ["HF_TOKEN"]  # the worker deploys the Space and starts the sandboxes
     # hf-jobs.yaml: the same run (task pin, roster, loop, limits) with the same model on a vLLM
     # job legion starts
-    for key in ("MODEL", "FLAVOR", "MAX_MODEL_LEN"):
-        monkeypatch.delenv(key, raising=False)
     hf = experiment_spec(monkeypatch, pins, "mini-swarm/hf-jobs.yaml",
                          "d0e1fee0f1036a80d5400d67f7fad9143668ba94")
     other = hf.types["agent"]
@@ -276,11 +275,10 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     # here, 660 s) + 5 min, more than the 15 min minimum
     assert hj.timeout == "3360s"
     # mixed.yaml: one agent per harness, the same names, task and loop; Codex on e2b here
-    for key in ("OPENAI_MODEL", "ANTHROPIC_MODEL", "PI_BACKEND", "CLAUDE_BACKEND"):
-        monkeypatch.delenv(key, raising=False)
     mixed = experiment_spec(monkeypatch, pins, "mini-swarm/mixed.yaml",
                             "d0e1fee0f1036a80d5400d67f7fad9143668ba94",
-                            {"BOARD_URL": "https://board.example", "CODEX_BACKEND": "e2b"})
+                            {"BOARD_URL": "https://board.example"},
+                            overrides={"agents": {"roles": {"codex": {"environment": {"backend": "e2b"}}}}})
     assert {n: (t.harbor.config.get("harness"), t.harbor.config["environment"]["backend"],
                 t.resolved_model.inference.key_env, t.secrets) for n, t in mixed.types.items()} == {
         "pi": (None, "hf-sandbox", "HF_INFERENCE_TOKEN", ["MSGBOARD_OPERATOR_TOKEN", "HF_TOKEN"]),
@@ -340,10 +338,10 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
     from ..fake_hub_jobs import FakeHubJobs
 
     pins["d0e1fee0f1036a80d5400d67f7fad9143668ba94"] = "a" * 40
-    monkeypatch.delenv("RUN_NAME", raising=False)
+    monkeypatch.setenv("BOARD_SPACE", "from-process-env")
     run = tmp_path / "run"
     run.mkdir()
-    (run / "run.env").write_text("RUN_NAME=from-run-env\nHF_TOKEN=run-env-token\n"
+    (run / "run.env").write_text("HF_TOKEN=run-env-token\n"
                                 "BOARD_SPACE=from-run-env\n")
     tokens = []
 
@@ -355,18 +353,86 @@ def test_serve_takes_the_run_dirs_environment(tmp_path, monkeypatch, pins):
     r = runner.invoke(cli.app, ["--run", str(run), "serve",
                                 str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml"), "--stop"])
     assert r.exit_code == 0, r.output
-    assert "no running servers of from-run-env" in r.output and tokens == ["run-env-token"]
+    assert "no running servers of mini-swarm-hf-jobs-1" in r.output and tokens == ["run-env-token"]
 
     url = "https://fake--8000.hf.jobs/v1"
-    monkeypatch.setattr(cli.ops, "wait_servers", lambda spec, rows, poll, say: [
-        {**row, "url": url} for row in rows
-    ])
+    def wait_servers(spec, rows, poll, say):
+        assert spec.types["agent"].harbor.resources["message_board"]["space_id"] == "from-run-env"
+        return [{**row, "url": url} for row in rows]
+
+    monkeypatch.setattr(cli.ops, "wait_servers", wait_servers)
+    profile = tmp_path / "profile file.yaml"
+    profile.write_text("namespace: profile-org\n")
+    first_env = tmp_path / "first env.env"
+    first_env.write_text("EXTRA=one\n")
+    second_env = tmp_path / "second env.env"
+    second_env.write_text("OTHER=two\n")
     r = runner.invoke(cli.app, ["--run", str(run), "serve",
-                                str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml")])
+                                str(EXPERIMENTS / "mini-swarm" / "hf-jobs.yaml"), "--name", "server-1",
+                                "--profile", str(profile), "--env", str(first_env), "--env", str(second_env),
+                                "--namespace", "cli-org"])
     assert r.exit_code == 0, r.output
+    stop_cmd = r.output.split("Stop them: ", 1)[1].split(", or ", 1)[0]
+    args = shlex.split(stop_cmd)
+    assert args[args.index("--run") + 1] == str(run)
+    assert args[args.index("--profile") + 1] == str(profile)
+    assert [args[i + 1] for i, item in enumerate(args) if item == "--env"] == [str(first_env), str(second_env)]
+    assert args[args.index("--namespace") + 1] == "cli-org"
+    assert args[args.index("--name") + 1] == "server-1"
     snippet = r.output.split("in its spec:\n", 1)[1].split("Stop them:", 1)[0]
     block = load_spec_yaml(dedent(snippet))["inference"]
     inference = Inference(**block, reasoning_effort="off")
     assert inference.urls == [url] and inference.key_env == "HF_INFERENCE_TOKEN"
     assert inference.api_format == "vllm_chat_completions"
     assert inference.thinking_template_kwargs() == {"enable_thinking": False}
+
+
+def test_init_rejected_worker_secret_does_not_persist(tmp_path, pins):
+    source = experiment(tmp_path / 'source')
+    run = tmp_path / 'run'
+    result = runner.invoke(cli.app, ['init', str(run), '--from', str(source),
+                                    '--workers.env.API_KEY', 'my-leaked-secret-value'])
+    assert result.exit_code != 0
+    assert 'API_KEY' in result.output
+    spec = run / 'experiment/spec.yaml'
+    assert spec.read_text() == (source / 'spec.yaml').read_text()
+    assert 'my-leaked-secret-value' not in spec.read_text()
+    # A rejected change to an existing run must also leave its spec untouched.
+    result = runner.invoke(cli.app, ['init', str(run), '--workers.env.API_KEY', 'another-secret-value'])
+    assert result.exit_code != 0
+    assert spec.read_text() == (source / 'spec.yaml').read_text()
+
+
+def test_serve_stop_command_preserves_swarm_override(tmp_path, monkeypatch):
+    from legion.controller.hf_jobs_servers import HFJobsServers
+
+    from ..conftest import make_spec
+    from ..fake_hub_jobs import FakeHubJobs
+
+    data = make_spec().model_dump(mode='json', by_alias=True)
+    data['inference'] = {'hf_jobs': {'flavor': 'cpu-basic', 'tool_call_parser': 'qwen3_coder'}}
+    path = tmp_path / 'swarm spec.yaml'
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr('legion.controller.hf_jobs_servers.hf_jobs_servers',
+                        lambda env: HFJobsServers(FakeHubJobs(), env.get('HF_TOKEN')))
+    monkeypatch.setattr(cli.ops, 'wait_servers', lambda spec, rows, poll, say: [
+        {**row, 'url': 'https://example.invalid/v1'} for row in rows])
+    result = runner.invoke(cli.app, ['serve', str(path), '--swarm', 'custom-swarm'])
+    assert result.exit_code == 0, result.output
+    stop_cmd = result.output.split('Stop them: ', 1)[1].split(', or ', 1)[0]
+    args = shlex.split(stop_cmd)
+    assert args[args.index('--swarm') + 1] == 'custom-swarm'
+    assert args[2] == str(path)
+
+
+def test_missing_variable_does_not_persist_rejected_worker_secret(tmp_path, pins, monkeypatch):
+    source = experiment(tmp_path / 'source')
+    spec = source / 'spec.yaml'
+    spec.write_text(spec.read_text().replace('model: moonshotai/Kimi-K2.5', 'model: ${MISSING_MODEL}'))
+    monkeypatch.delenv('MISSING_MODEL', raising=False)
+    run = tmp_path / 'run'
+    result = runner.invoke(cli.app, ['init', str(run), '--from', str(source),
+                                    '--workers.env.API_KEY', 'my-leaked-secret-value'])
+    assert result.exit_code != 0 and 'unset variables without a default' in result.output
+    saved = (run / 'experiment/spec.yaml').read_text()
+    assert saved == spec.read_text() and 'my-leaked-secret-value' not in saved

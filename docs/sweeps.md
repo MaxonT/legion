@@ -9,18 +9,28 @@ The [s³ aggregation example](../experiments/s3-aggregation/sweep.yaml) uses two
 team sizes, exact per-agent task selectors and an existing vLLM endpoint.
 
 ```sh
-export BUCKET_ID=your-namespace/private-run-bucket
-export VLLM_URL=http://model-host:8000/v1
-uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile cluster.env --plan
-uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile cluster.env \
-  --secrets secrets.env --root runs/aggregation-sweep
+uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm --plan \
+  --inference.urls http://model-host:8000/v1
+uv run legion sweep experiments/s3-aggregation/sweep.yaml --profile hfc-slurm \
+  --secrets secrets.env --root runs/aggregation-sweep --inference.urls http://model-host:8000/v1
 ```
 
-The YAML names a base `spec` relative to the matrix file, defaulting to
-`spec.yaml`. Common `overrides` apply first. Each `matrix` axis names one or
-more choices, each of which can override multiple spec fields. Axes are applied
-in name order. Mappings merge, lists and scalars replace, and `null` removes a
-field from the base. The matrix expands into one cell per combination.
+Create the named YAML profile as described in [cluster profiles](../README.md#cluster-profiles);
+Slurm jobs require `VENV`. With a YAML profile, export it in the driver's environment;
+each attempt's `init` saves it in `run.env` unless the run or cluster already sets it.
+Export `SLURM_PARTITION` (or set `CTL_PARTITION` and `WORLD_PARTITION`) for controller and
+world jobs. The profile's `compute.partition` selects worker jobs. Alternatively,
+`--profile cluster.env` supplies these environment settings and `${VAR}` placeholders.
+Resume an existing sweep with its original profile and the same overrides.
+
+The YAML names a base `spec` relative to the matrix file, defaulting to `spec.yaml`.
+Layers apply in this order: base spec → sweep `overrides:` → YAML `--profile` →
+`matrix` axes in name order → CLI `--dotted.arg` overrides → placeholder substitution.
+Each matrix axis names one or more choices, each of which can override multiple spec fields.
+Profile fields override sweep `overrides:`, so keep per-experiment sizing out of reusable profiles.
+Mappings merge, lists and scalars replace, and `null` removes a
+field from the base. The matrix expands into one cell per combination. Sweep attempt names are
+generated; `--name` is not supported. `--plan` prints JSON, and `--plan --json` is equivalent.
 
 Give each role a loop and pin `task.revision` to a commit SHA. The sweep waits
 for every planned agent to finish and grade. `max_runs` bounds concurrent
@@ -78,7 +88,6 @@ to it: the per-run tokens and the `--secrets` keys the spec reads.
 Each Trial's score is its Harbor verifier's reward; aggregate rewards across cells from
 `legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).
 `legion results --vote` gives maj@k per cell or across seed cells ([majority vote](results.md#majority-vote)).
-
 
 ## Trajectory selection
 

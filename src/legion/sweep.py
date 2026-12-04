@@ -35,8 +35,9 @@ from legion.harbor.results import safe_error, write_json
 from legion.harbor.spec import Duration, Spec, substitute
 from legion.hub_retry import HubCooldown, HubStopped, _chain, retry_at, retry_delay, transient
 from legion.models import DRAIN_HEADROOM_S, INFRA_STOP_REASONS, Inference, SwarmSpec, load_spec_yaml
+from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path, yaml_profile
+from legion.redact import MIN_SECRET
 from legion.secrets_file import SecretsFileError, read_file
-from legion.specmerge import _overlay
 from legion.specrender import read_env_file
 
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -128,6 +129,7 @@ class Plan:
     fingerprint: str
     source_hash: str
     credentials: tuple[str, ...] = field(repr=False)
+    overrides: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 def _selector_cells(config: SelectorConfig, cells: list[Cell]) -> tuple[list[Cell], list[Cell]]:
@@ -250,27 +252,32 @@ def _sweep_error(exc: BaseException, credentials: tuple[str, ...]) -> str:
     return safe_error(ValueError(details), credentials)
 
 
-def make_plan(path: Path, *, profile: Path | None = None, secrets_file: Path | None = None) -> Plan:
+def make_plan(path: Path, *, profile: str | Path | None = None, secrets_file: Path | None = None,
+              overrides: dict[str, Any] | None = None) -> Plan:
     """Expand and validate a matrix without contacting a controller, Hub or scheduler."""
+    profile = profile_path(profile)
     env = dict(os.environ)
-    if profile is not None:
+    if profile is not None and not is_yaml(profile):
         env.update(read_env_file(profile))
-    credentials: tuple[str, ...] = ()
+    credentials = tuple(value for key, value in env.items()
+                        if is_sensitive_env_key(key) and len(value) >= MIN_SECRET)
     if secrets_file is not None:
         try:
             file_values = read_file(secrets_file)
         except SecretsFileError as exc:
             raise ValueError(str(exc)) from None
-        credentials = tuple(file_values.values())
+        credentials += tuple(file_values.values())
         env.update(file_values)
     try:
-        return _plan(path, profile, secrets_file, env, credentials)
+        return _plan(path, profile, secrets_file, env, credentials, overrides or {})
     except (OSError, TypeError, ValueError) as exc:
         raise ValueError(_sweep_error(exc, credentials)) from None
 
 
 def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
-          env: dict[str, str], credentials: tuple[str, ...]) -> Plan:
+          env: dict[str, str], credentials: tuple[str, ...], overrides: dict[str, Any]) -> Plan:
+    if "name" in overrides:
+        raise ValueError("--name: sweep assigns a unique name to each attempt")
     config_data = _yaml(path)
     if config_data.get('selector') is not None:
         config_data['selector'] = substitute(config_data['selector'], env)
@@ -280,7 +287,10 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         if cache.is_absolute() or not cache.parts or '..' in cache.parts or not config.selector.cache.strip():
             raise ValueError('selector.cache must be a relative file path inside the sweep root')
     source = (path.parent / config.spec).resolve()
-    base = _overlay(_yaml(source), config.overrides)
+    base = _yaml(source)
+    base = overlay(base, config.overrides, delete_none=True)
+    if is_yaml(profile):
+        base = overlay(base, yaml_profile(profile, Spec))
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / "experiment"
         rundir.copy_experiment(source.parent, stage, rundir.InitReport(),
@@ -298,7 +308,8 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         key = _digest(labels)[:12]
         raw = base
         for axis, label in labels.items():
-            raw = _overlay(raw, config.matrix[axis][label])
+            raw = overlay(raw, config.matrix[axis][label], delete_none=True)
+        raw = overlay(raw, overrides, delete_none=True)
         # The actual attempt gets its own name, independent of any name in the base spec.
         raw = deepcopy({**raw, "name": f"sweep-{key}"})
         spec = Spec.model_validate(substitute(raw, env))
@@ -336,7 +347,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         fingerprint_config.pop('selector')  # Existing sweeps retain their resume fingerprint.
     fingerprint = _digest([fingerprint_config, [c.fingerprint for c in cells],
                            hashlib.sha256(profile.read_bytes()).hexdigest() if profile else None])
-    return Plan(config, source, cells, fingerprint, source_hash, credentials)
+    return Plan(config, source, cells, fingerprint, source_hash, credentials, deepcopy(overrides))
 
 
 class Attempt(BaseModel):
@@ -408,7 +419,7 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
                 raise ValueError("the staged experiment files changed since preparation")
         else:
             stage.rename(target)
-    report = rundir.init(run, profile=profile, secrets_file=secrets_file, cache=cache)
+    report = rundir.init(run, profile=None if is_yaml(profile) else profile, secrets_file=secrets_file, cache=cache)
     if report.failed:
         raise ValueError("legion init failed: " + ", ".join(c.name for c in report.checks if c.ok is False))
     _keep_exported(plan, cell, run, secrets_file)
@@ -1236,7 +1247,7 @@ def abandon(plan: Plan, root: Path, attempt_ids: list[str], *, reason: str = "ab
 
 def _selector_credentials(plan: Plan, profile: Path | None, secrets_file: Path | None) -> tuple[str, ...]:
     env = dict(os.environ)
-    if profile:
+    if profile and not is_yaml(profile):
         env.update(read_env_file(profile))
     if secrets_file:
         env.update(read_file(secrets_file))
@@ -1250,9 +1261,12 @@ def _selector_credentials(plan: Plan, profile: Path | None, secrets_file: Path |
                if block.key_env and env.get(block.key_env, '').strip()]
     return (*plan.credentials, *secrets, *(secret.strip() for secret in secrets))
 
-def execute(plan: Plan, root: Path, *, profile: Path | None = None, secrets_file: Path | None = None,
-            say: Callable[[str], None] = print) -> list[dict]:
+def execute(plan: Plan, root: Path, *, profile: str | Path | None = None, secrets_file: Path | None = None,
+            overrides: dict[str, Any] | None = None, say: Callable[[str], None] = print) -> list[dict]:
     """Resume in-flight attempts before spending slots on new ones."""
+    if overrides is not None and overrides != plan.overrides:
+        raise ValueError("sweep overrides differ from the planned overrides; create a new plan")
+    profile = profile_path(profile)
     root = root.resolve()
     if root.is_relative_to(plan.source.parent):
         raise ValueError("place the sweep output outside the experiment folder")
@@ -1399,7 +1413,7 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     if not cache.resolve().is_relative_to(root.resolve()) or cache.is_symlink():
         raise ValueError('selector.cache must be inside the sweep root without symlinks')
     env = dict(os.environ)
-    if profile:
+    if profile and not is_yaml(profile):
         env.update(read_env_file(profile))
     if secrets_file:
         env.update(read_file(secrets_file))

@@ -10,19 +10,19 @@ those names.
 **Needs**
 
 - `HF_TOKEN` and `HF_INFERENCE_TOKEN`: create the fine-grained tokens described below.
-- `BOARD_SPACE`: required unique name per run; a bare name uses `HF_TOKEN`'s personal account.
+- `--resources.message_board.space_id`: required unique name per run; a bare name uses `HF_TOKEN`'s personal account.
   A qualified `<namespace>/<name>` explicitly selects another permitted account.
-- Optional: `RUN_NAME`; the launch commands below choose a fresh name for each run.
+- Choose a fresh run name with `--name` for each launch.
   `legion init` writes every `${VAR}` of the spec into `run.env`.
 
 The examples omit `namespace`: HF Jobs and sandboxes use `HF_TOKEN`'s personal account;
 router calls use the inference key's default billing account with no org bill-to header.
 Give every independent run its own board; the specs have no shared board default.
-Board placement is selected separately by `BOARD_SPACE`.
+Board placement is selected with `--resources.message_board.space_id`.
 
 **Cost**: a few minutes of `cpu-basic` per agent (the loop runs at most 8 minutes) plus a few
 hundred thousand tokens of Qwen3.8-27B: cents per run. The board's Space runs on free CPU Basic.
-Keep the same `BOARD_SPACE` when resuming a run. For another run, choose a fresh value.
+Keep the same board Space name when resuming a run. For another run, choose a fresh value.
 
 ## Tokens
 
@@ -56,14 +56,14 @@ need a change to credential handling, beyond this example's configuration.
 **Launch**
 
 ```sh
-export RUN_NAME="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
-export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/team.yaml   # the loop prompts the agents
-uv run legion status "$RUN_NAME"
+run_name="mini-swarm-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+uv run legion launch experiments/mini-swarm/team.yaml --name "$run_name" \
+  --resources.message_board.space_id "$run_name"   # the loop prompts the agents
+uv run legion status "$run_name"
 ```
 
 The run ends on its own once the loop is over and every agent is idle, and writes the bundle
-under `.legion/` (`uv run legion stop "$RUN_NAME" --delete --yes` ends it early).
+under `.legion/` (`uv run legion stop "$run_name" --delete --yes` ends it early).
 Legion leaves the board Space running. After its workers have stopped, you may delete a
 board newly created for this run. Leave pre-existing and shared boards in place.
 
@@ -81,24 +81,24 @@ board ([harnesses](../../docs/harnesses.md)). Each role runs on its own worker, 
 deployed once and every worker joins it by URL.
 
 **Needs**, besides `team.yaml`'s tokens: `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`, each given
-only to its own role's agents. Set `CODEX_BACKEND=e2b` (with `E2B_API_KEY`) to put the Codex
-agent in an E2B sandbox and the others in HF Sandboxes. `OPENAI_MODEL` and `ANTHROPIC_MODEL`
-default to `gpt-5-mini` and `claude-haiku-5-5`.
+only to its own role's agents. Pass `--agents.roles.codex.environment.backend e2b` (with `E2B_API_KEY`) to put the Codex
+agent in an E2B sandbox and the others in HF Sandboxes. The Codex and Claude models default to `gpt-5-mini` and `claude-haiku-5-5`.
 
 ```sh
-export RUN_NAME="mini-swarm-mixed-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+run_name="mini-swarm-mixed-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 # deploy the board once: its URL and a new operator token, in this shell only
 eval "$(uv run python -c "
-import os, shlex
+import shlex, sys
 from msgboard import auth
 from msgboard.space import deploy
 _, token, _ = auth.new_token()
-d = deploy(os.environ['RUN_NAME'], operator_token=token, private=False)
-print(f'export BOARD_URL={shlex.quote(d.url)} MSGBOARD_OPERATOR_TOKEN={shlex.quote(token)}')
-")"
+d = deploy(sys.argv[1], operator_token=token, private=False)
+print(f'BOARD_URL={shlex.quote(d.url)}; export MSGBOARD_OPERATOR_TOKEN={shlex.quote(token)}')
+" "$run_name")"
 curl -s "$BOARD_URL/v1/health"   # repeat until it says "ok" (the Space builds for a few minutes)
-uv run legion launch experiments/mini-swarm/mixed.yaml
-uv run legion status "$RUN_NAME"
+uv run legion launch experiments/mini-swarm/mixed.yaml --name "$run_name" \
+  --resources.message_board.url "$BOARD_URL"
+uv run legion status "$run_name"
 ```
 
 **Cost**: as `team.yaml` for the Pi agent and the sandboxes, plus a few hundred thousand tokens
@@ -113,10 +113,10 @@ points the agents at it and cancels it when the run ends (docs/open-models.md, "
 starts").
 
 ```sh
-export RUN_NAME="mini-swarm-hf-jobs-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
-export BOARD_SPACE="$RUN_NAME"
-uv run legion launch experiments/mini-swarm/hf-jobs.yaml   # prints the job's progress, then preflight
-uv run legion status "$RUN_NAME"                         # the job's URL, state, uptime, context window
+run_name="mini-swarm-hf-jobs-$(uv run python -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+uv run legion launch experiments/mini-swarm/hf-jobs.yaml --name "$run_name" \
+  --resources.message_board.space_id "$run_name"   # prints the job's progress, then preflight
+uv run legion status "$run_name"                         # the job's URL, state, uptime, context window
 ```
 
 What differs from `team.yaml`:
@@ -127,17 +127,17 @@ What differs from `team.yaml`:
 -    provider: deepinfra
 -  api_key_env: HF_INFERENCE_TOKEN
 +  hf_jobs:
-+    flavor: ${FLAVOR:-h200}
++    flavor: h200
 +    tool_call_parser: qwen3_coder
 +    reasoning_parser: qwen3
 +    vllm_args:
-+      - max_model_len=${MAX_MODEL_LEN:-131072}
++      - max_model_len=131072
 +    startup_timeout: 30m
 +  api_key_env: HF_INFERENCE_TOKEN
 +  max_working: 3
 ```
 
-Both variants use their own `RUN_NAME` and `BOARD_SPACE`, chosen in the launch commands above.
+Both variants use their own run and board Space names, chosen in the launch commands above.
 
 **Tokens.** Here `HF_INFERENCE_TOKEN` is the agents' key to the jobs proxy, which wants an HF
 token that can read the job's namespace (`HF_TOKEN`'s personal account in this example).
@@ -159,11 +159,11 @@ the input count here includes what the router reports as cache reads.
 three agents may each fill theirs. On an `a100-large` ($2.50/h) the 27B's bf16 weights take
 51 GiB and leave KV cache for 277,963 tokens: 2.12 requests of 131,072 at once. An `h200`
 holds 1,167,090 tokens: 8.9 of them. Three agents would fit on the A100 at
-`MAX_MODEL_LEN=90112` (3 × 90,112 < 277,963; not run), below Qwen's 128k.
+`max_model_len=90112` (3 × 90,112 < 277,963; not run), below Qwen's 128k.
 
-**Other sizes.** Choose a fresh `RUN_NAME` and `BOARD_SPACE` as above for another independent
-run. Only `model` and `flavor` change (`MODEL`, `FLAVOR` and `MAX_MODEL_LEN` fill them in),
-e.g. `uv run legion launch experiments/mini-swarm/hf-jobs.yaml --model Qwen/Qwen3.5-0.8B --inference.hf_jobs.flavor l4x1`.
+**Other sizes.** Choose a fresh run and board Space name as above for another independent
+run. Override `model`, `inference.hf_jobs.flavor` and, if needed, `inference.hf_jobs.vllm_args` on launch,
+e.g. `uv run legion launch experiments/mini-swarm/hf-jobs.yaml --name "$run_name" --resources.message_board.space_id "$run_name" --model Qwen/Qwen3.5-0.8B --inference.hf_jobs.flavor l4x1`.
 
 | Model | Flavor | $/h | Ran |
 |---|---|---|---|
@@ -175,5 +175,5 @@ e.g. `uv run legion launch experiments/mini-swarm/hf-jobs.yaml --model Qwen/Qwen
 | `Qwen/Qwen3.8-27B` | `h200` | 5.00 | yes: ready in 3.5 min, preflight ok, 8.9 × 128k; the example |
 | `Qwen/Qwen3.8-27B-FP8` | `l40sx1` | 1.80 | no |
 
-`legion serve experiments/mini-swarm/hf-jobs.yaml` starts the server alone, for several runs to
+`legion serve experiments/mini-swarm/hf-jobs.yaml --resources.message_board.space_id mini-swarm-server` starts the server alone, for several runs to
 share through `inference.urls`.

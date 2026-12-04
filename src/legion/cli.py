@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -22,14 +23,17 @@ from typer.core import TyperCommand, TyperGroup
 
 from legion import ops, results, rundir
 from legion import status as legion_status
+from legion.buckets import resolve_bucket_id
 from legion.client import Client, ClientError
 from legion.harbor.results import safe_error
 from legion.harbor.spec import Spec
 from legion.models import SwarmSpec, load_spec_yaml
 from legion.ops import SpecError, check_spec, read_spec, source_header
+from legion.profiles import is_sensitive_env_key, is_yaml, overlay, profile_path, yaml_profile
+from legion.redact import MIN_SECRET
 from legion.secrets_file import SecretsFileError, read_file
 from legion.speccli import _members, describe, parse, resolve, validation_lines
-from legion.specrender import at_ref, read_env_file, render
+from legion.specrender import at_ref, read_env_file, render, substitute
 from legion.world.__main__ import world_app
 
 
@@ -264,12 +268,12 @@ class _SpecCommand(TyperCommand):
             if spec_flag:
                 extra.append(token)
                 if "=" not in token and i + 1 < len(args) and not args[i + 1].startswith("--"):
-                    # Boolean flags take a value only when it is explicitly boolean.
+                    # Boolean flags consume explicit boolean and null values.
                     found = resolve(key, Spec) or resolve(key, SwarmSpec)
                     members = _members(found[1].annotation) if found is not None else []
                     boolean = bool in members
-                    if not name.startswith("--no-") and (not boolean or (args[i + 1].lower() in ("true", "false") or
-                         (type(None) in members and args[i + 1].lower() in ("null", "~")))):
+                    if not name.startswith("--no-") and (not boolean or
+                         args[i + 1].lower() in ("true", "false", "null", "~")):
                         i += 1
                         extra.append(args[i])
             else:
@@ -300,10 +304,27 @@ def _overrides(ctx: typer.Context, path: str) -> dict:
         _fail([str(e)])
 
 
+def _profile(value, path, overrides, env_files=()):
+    try:
+        profile = profile_path(value)
+        if is_yaml(profile):
+            return profile, overlay(yaml_profile(profile, _spec_model(path)), overrides), list(env_files)
+        return profile, overrides, [*([str(profile)] if profile else []), *env_files]
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        _fail([str(error)])
+
+
 def _dry_spec(path: str, env_files, overrides: dict, secrets: dict | None = None,
               extra_env: dict | None = None) -> None:
     # Validate the user-facing spec without pinning tasks or contacting a controller.
+    secret_values = sorted((v for v in (secrets or {}).values() if v), key=len, reverse=True)
     try:
+        env = {**os.environ, **(extra_env or {})}
+        for file in env_files:
+            env.update(read_env_file(file))
+        explicit = list((secrets or {}).values())
+        ambient = [v for k, v in env.items() if is_sensitive_env_key(k) and len(v) >= MIN_SECRET]
+        secret_values = sorted({v for v in [*ambient, *explicit] if v}, key=len, reverse=True)
         data = render(path, env_files, overrides=overrides, extra_env=extra_env)
         model = Spec if isinstance(data, dict) and "task" in data else SwarmSpec
         spec = model.model_validate(data)
@@ -314,20 +335,20 @@ def _dry_spec(path: str, env_files, overrides: dict, secrets: dict | None = None
             if isinstance(value, list):
                 return [redact(item) for item in value]
             if isinstance(value, str):
-                for secret in (secrets or {}).values():
+                for secret in secret_values:
                     if secret:
                         value = value.replace(secret, "[REDACTED]")
             return value
         typer.echo(json.dumps(redact(output), indent=2))
     except ValidationError as e:
         lines = validation_lines(e, model, path)
-        for secret in (secrets or {}).values():
+        for secret in secret_values:
             if secret:
                 lines = [line.replace(secret, "[REDACTED]") for line in lines]
         _fail(lines)
     except (ValueError, OSError, yaml.YAMLError) as e:
         message = str(e)
-        for secret in (secrets or {}).values():
+        for secret in secret_values:
             if secret:
                 message = message.replace(secret, "[REDACTED]")
         _fail([message])
@@ -359,8 +380,7 @@ def init(
     secrets: str = typer.Option(None, "--secrets", metavar="FILE",
                                 help="NAME=value file (mode 600) filling run.env's missing keys."),
     profile: str = typer.Option(None, "--profile", metavar="FILE",
-                                help="Cluster profile (env file) to copy to RUN_DIR/cluster.env, "
-                                     "read before run.env (docs/slurm.md)."),
+                                help="Cluster profile name, YAML overlay or env file (docs/slurm.md)."),
     dry_run: bool = typer.Option(False, "--dry-run"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -372,15 +392,14 @@ def init(
     if not path.exists() and from_:
         path = Path(from_) / "spec.yaml"
     overrides = _overrides(ctx, str(path))
+    profile, overrides, _ = _profile(profile, str(path), overrides)
     if dry_run:
         cluster = Path(run_dir) / "cluster.env"
-        if profile and not Path(profile).is_file():
-            _fail([f"--profile {profile}: no such file"])
         try:
             secret_values = read_file(secrets) if secrets else {}
         except SecretsFileError as e:
             _fail([str(e)])
-        base = cluster if cluster.is_file() else Path(profile) if profile else None
+        base = cluster if cluster.is_file() else profile if profile and not is_yaml(profile) else None
         run_env = Path(run_dir) / "run.env"
         try:
             extra_env = {**(read_env_file(base) if base else {}), **secret_values,
@@ -392,7 +411,8 @@ def init(
     if json_output:
         _fail(["--json requires --dry-run"])
     try:
-        rep = rundir.init(run_dir, from_, secrets_file=secrets, profile=profile, overrides=overrides)
+        rep = rundir.init(run_dir, from_, secrets_file=secrets,
+                          profile=None if is_yaml(profile) else profile, overrides=overrides)
     except ValueError as e:
         _fail([str(e)])
     for what in rep.created:
@@ -588,6 +608,7 @@ def export_(
                                           "its own, for its secret-named values). "
                                           "Repeatable.")] = None,
     workers: int = typer.Option(16, "--workers", min=1, help="Maximum concurrent runs."),
+    profile: str = typer.Option(None, "--profile", help="Cluster profile supplying bucket_id."),
     push_to: str | None = typer.Option(
         None, "--push", metavar="ORG/NAME",
         help="Upload the folder to this dataset, created private; a public one is refused."),
@@ -606,6 +627,26 @@ def export_(
         for path in secrets or []:  # fails closed: a missing or unreadable file stops here
             values |= export.Secrets.read(path, every_value=True)
         keep = export.Secrets(values)
+        selected = profile_path(profile)
+        if selected and not bucket:
+            if is_yaml(selected):
+                try:
+                    config = yaml_profile(selected, Spec)
+                except ValueError as first:
+                    try:
+                        config = yaml_profile(selected, SwarmSpec)
+                    except ValueError:
+                        raise first from None
+                bucket_id = substitute(config.get("bucket_id"), dict(os.environ))
+            else:
+                bucket_id = read_env_file(selected).get("BUCKET_ID")
+            if isinstance(bucket_id, str) and bucket_id and "/" not in bucket_id:
+                namespace = substitute(config.get("namespace"), dict(os.environ)) if is_yaml(selected) else None
+                bucket_id = resolve_bucket_id(bucket_id, namespace or "", rundir.hub_api(None))
+            if bucket_id:
+                if not isinstance(bucket_id, str):
+                    raise ValueError("profile bucket_id must be a string")
+                bucket = bucket_id if bucket_id.startswith("hf://") else f"hf://buckets/{bucket_id}"
         sources: list[export.Source] = []
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
@@ -632,7 +673,7 @@ def export_(
         typer.echo(f"{len(sources)} runs, {trials} trials -> {out}")
         if push_to:
             typer.echo(export.push(out, push_to))
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, yaml.YAMLError, httpx.HTTPError) as e:
         message = (keep or export.Secrets(values)).clean(safe_error(e, values, limit=None).encode())
         _fail([message.decode(errors="replace")[:2000]])
 
@@ -652,6 +693,7 @@ def launch(
     strict: bool = typer.Option(
         False, "--strict", help="Treat models that were not probed (unverified) as failures."),
     env_files: list[str] | None = ENV_OPT,
+    profile: str = typer.Option(None, "--profile", help="Cluster profile name or file."),
     ref: str | None = REF_OPT,
     dry_run: bool = typer.Option(False, "--dry-run"),
     json_output: bool = typer.Option(False, "--json"),
@@ -677,7 +719,7 @@ def launch(
         _fail(["provide a spec, folder, swarm, or --run RUN_DIR"])
     api = _api()
     if ref is None and ops.is_swarm_name(target):
-        if ctx.meta.get("spec_args") or dry_run or json_output:
+        if ctx.meta.get("spec_args") or dry_run or json_output or profile:
             _fail(["spec overrides and --dry-run require a spec file or folder"])
         if hold:
             _fail(["--hold takes the experiment folder (it starts the run's controller)"])
@@ -685,7 +727,7 @@ def launch(
         return
     spec_file, ref_header = _at_ref(_spec_file(target), ref)
     overrides = _overrides(ctx, spec_file)
-    env_files = [*api.env_files, *(env_files or ())]
+    _, overrides, env_files = _profile(profile, spec_file, overrides, [*api.env_files, *(env_files or ())])
     if dry_run:
         _dry_spec(spec_file, env_files, overrides)
         return
@@ -706,13 +748,15 @@ def launch(
     _show_launch(spec.swarm, done, strict)
 
 
-@app.command("sweep")
+@app.command("sweep", cls=_SpecCommand)
 def sweep(
+    ctx: typer.Context,
     matrix_file: Annotated[Path, typer.Argument(metavar="SWEEP_YAML")],
     root: Annotated[Path | None, typer.Option(help="Directory for attempt receipts, runs and rows.jsonl.")] = None,
-    profile: Annotated[Path | None, typer.Option(help="Cluster profile for each run.")] = None,
+    profile: Annotated[str | None, typer.Option(help="Cluster profile name or file for each run.")] = None,
     secrets: Annotated[Path | None, typer.Option(help="Mode 600 secrets file for legion init.")] = None,
     plan: Annotated[bool, typer.Option("--plan", help="Print cells and task pins without submitting.")] = False,
+    json_output: bool = typer.Option(False, "--json", help="With --plan, print JSON."),
     abandon: Annotated[list[str] | None, typer.Option(
         "--abandon", help="Cancel an open attempt's Slurm jobs and mark it abandoned so a resume can retry it (repeatable)."
     )] = None,
@@ -721,26 +765,51 @@ def sweep(
     # The sweep driver uses POSIX file locks. Other commands do not need them.
     from legion import sweep as sweep_runner
 
+    if json_output and not plan:
+        raise typer.BadParameter("--json requires --plan", param_hint="--json")
     if root is None and not plan:
         raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
     if abandon and plan:
         raise typer.BadParameter("--abandon cannot be combined with --plan", param_hint="--abandon")
     planned = None
+    credentials = tuple(value for key, value in os.environ.items()
+                        if is_sensitive_env_key(key) and len(value) >= MIN_SECRET)
     try:
-        planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets)
+        if secrets:
+            credentials += tuple(read_file(secrets).values())
+        if profile:
+            candidate = Path(profile).expanduser()
+            if candidate.is_file() and not is_yaml(candidate):
+                credentials += tuple(value for key, value in read_env_file(candidate).items()
+                                     if is_sensitive_env_key(key) and len(value) >= MIN_SECRET)
+        spec_overrides = parse(ctx.meta.get("spec_args", []), Spec)
+        profile = profile_path(profile)
+        planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets,
+                                         overrides=spec_overrides)
         if plan:
-            cells = [cell.describe() for cell in planned.cells]
+            cells = [{**cell.describe(), "bucket_id": cell.spec.bucket_id,
+                      "inference": {"urls": cell.spec.inference.urls}} for cell in planned.cells]
             output = ({"cells": cells, "selector": planned.config.selector.model_dump(mode="json")}
                       if planned.config.selector else cells)
-            typer.echo(json.dumps(output, indent=2))
+            # Plan data may include values supplied through --secrets, including in URLs.
+            def clean(value):
+                if isinstance(value, dict):
+                    return {key: clean(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [clean(item) for item in value]
+                if isinstance(value, str):
+                    return safe_error(ValueError(value), planned.credentials, limit=None).removeprefix("ValueError: ")
+                return value
+            typer.echo(json.dumps(clean(output), indent=2))
             return
         if abandon:
             sweep_runner.abandon(planned, root, abandon, say=typer.echo)
             typer.echo(f"summary: {root / 'rows.jsonl'}")
             return
-        rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets, say=typer.echo)
-    except (OSError, TypeError, ValueError, httpx.HTTPError, ops.SpecError, ClientError) as error:
-        _fail([safe_error(error, planned.credentials if planned else ())])
+        rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets,
+                                    overrides=spec_overrides, say=typer.echo)
+    except (OSError, TypeError, ValueError, SecretsFileError, httpx.HTTPError, ops.SpecError, ClientError) as error:
+        _fail([safe_error(error, (*credentials, *planned.credentials) if planned else credentials)])
     typer.echo(f"summary: {root / 'rows.jsonl'}")
     if any(row["status"] != "completed" for row in rows):
         raise typer.Exit(1)
@@ -862,6 +931,7 @@ def update(
     check: bool = typer.Option(
         False, "--check", help="Run every check and print the diff; apply nothing (exit 1 if refused)."),
     env_files: list[str] | None = ENV_OPT,
+    profile: str = typer.Option(None, "--profile", help="Cluster profile name or file."),
     ref: str | None = REF_OPT,
     dry_run: bool = typer.Option(False, "--dry-run"),
     json_output: bool = typer.Option(False, "--json"),
@@ -874,6 +944,7 @@ def update(
     sources: dict[str, str] = {}
     env_files = [*_api().env_files, *(env_files or ())]
     overrides = _overrides(ctx, spec_file)
+    _, overrides, env_files = _profile(profile, spec_file, overrides, env_files)
     if dry_run:
         _dry_spec(spec_file, env_files, overrides)
         return
@@ -902,6 +973,7 @@ def serve(
     timeout: str = typer.Option(None, "--timeout", help="The jobs' lifetime, e.g. 4h (default: "
                                                         "the spec's hf_jobs.timeout)."),
     env_files: list[str] | None = ENV_OPT,
+    profile: str = typer.Option(None, "--profile", help="Cluster profile name or file."),
     dry_run: bool = typer.Option(False, "--dry-run"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -913,9 +985,11 @@ def serve(
     from legion.controller.servers import Servers, groups
     from legion.models import parse_duration
 
-    env_files = [*_api().env_files, *(env_files or ())]  # a run dir's cluster.env, run.env
+    user_env_files = list(env_files or ())
+    env_files = [*_api().env_files, *user_env_files]  # a run dir's cluster.env, run.env
     spec_file = _spec_file(target)
     overrides = _overrides(ctx, spec_file)
+    _, overrides, env_files = _profile(profile, spec_file, overrides, env_files)
     if dry_run:
         _dry_spec(spec_file, env_files, overrides)
         return
@@ -966,7 +1040,24 @@ def serve(
                    "\n    api_format: vllm_chat_completions"
                    f"\n    api_key_env: HF_INFERENCE_TOKEN  # an HF token that can read "
                    f"{rs[0]['namespace']}")
-    typer.echo(f"Stop them: legion serve {target} --stop, or "
+    stop_cmd = "legion"
+    if _api().env_files and (run_dir := _api().env.get("LEGION_RUN_DIR")):
+        stop_cmd += f" --run {shlex.quote(run_dir)}"
+    stop_cmd += f" serve {shlex.quote(target)} --stop"
+    if profile:
+        stop_cmd += f" --profile {shlex.quote(profile)}"
+    for file in user_env_files:
+        stop_cmd += f" --env {shlex.quote(file)}"
+    for key in ("namespace", "swarm"):
+        if overrides.get(key) is not None:
+            stop_cmd += f" --{key} {shlex.quote(str(overrides[key]))}"
+    if overrides.get("name") is not None:
+        stop_cmd += f" --name {shlex.quote(spec.swarm)}"
+    if isinstance(overrides.get("task"), dict) and "selector" in overrides["task"]:
+        selector = overrides["task"]["selector"]
+        for item in selector if isinstance(selector, list) else [selector]:
+            stop_cmd += f" --task.selector {shlex.quote(str(item))}"
+    typer.echo(f"Stop them: {stop_cmd}, or "
                + "; ".join(f"hf jobs cancel {r['job_id']} --namespace {r['namespace']}"
                            for r in rows))
 

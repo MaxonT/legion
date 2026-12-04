@@ -1,12 +1,12 @@
 # CIB: one Pi agent is the evaluated teammate in one Collaborative Intelligence episode.
 # The Harbor task runs everything else: the scripted and live teammates (`team`) and the
 # model gateway (`model-compat`) through which the agent reaches its model.
-#   uv run legion launch experiments/cib/solo.yaml       # one case (CASE), Gemini by default
+#   uv run legion launch experiments/cib/solo.yaml       # one case (--task.selector), Gemini by default
 # Secrets stay in the launching shell, never in this file: the evaluated model's key (named by
 # MODEL_KEY_ENV), CI_PRIVATE_READOUT_API_KEY (the same key, for the team's private final-answer
 # call) and the team's partner and judge credentials. Local workers inherit the shell's env, and
 # docker/podman compose reads them from there. README.md has the variables per model.
-name: ${RUN_NAME:-cib}
+name: cib
 model: ${MODEL:-gemini-3.8-flash}  # the raw id the gateway forwards: no Harbor provider prefix
 inference:
   urls:
@@ -18,7 +18,7 @@ inference:
 task:
   repo: https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark
   revision: 070e8bf4264f0d88d88d0286e2772fb497f147ba
-  selector: ${CASE:-ci-sharing-h2-r-choosing-the-safe-field-station-solo-s0}
+  selector: ci-sharing-h2-r-choosing-the-safe-field-station-solo-s0
 agents:
   count: 1  # the task supplies the teammates
 environment:
