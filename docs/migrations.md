@@ -2,14 +2,24 @@
 
 Spec changes that need you to edit a spec or a stored swarm, newest first.
 
+## 2026-12-05 · Single-mode experiment specs
+
+The AoPS team spec moves from `experiments/aops-math/spec.yaml` to
+`experiments/aops-math/team.yaml`. AoPS and s3-maze each provide
+`parallel.yaml`, `serial.yaml`, `team.yaml`, and one sweep per mode. The s3-maze
+specs default to local compute and Qwen/Qwen3.5-9B. The s3-maze team uses vLLM
+`urls` from `SERVER_URL` in place of `hf_router` with `HF_INFERENCE_TOKEN`.
+For an authenticated endpoint, set `INFERENCE_API_KEY_ENV` to the variable name
+that holds the key. On Slurm, use the sweep files or initialize a run with a Slurm
+profile and `--compute.kind slurm`.
+
 ## 2026-12-04 · Derived-latency comparisons
 
 `legion ladder` is removed. Export each run or sweep with `legion export`, then compare
 exports with `legion results`, choosing a baseline with `--baseline`. Use repeatable
 `--vote K` or `--select K` for solo pools. Selector sweeps now calculate selection by
 explicit size and no longer compute equal-budget ladder levels. The `legion.ladder` Python module
-is removed; `legion.selector.select` accepts evidence-loaded solo runs and `sizes=[K]`. The aops-math sweep is now
-`experiments/aops-math/sweep-comparison.yaml`.
+is removed; `legion.selector.select` accepts evidence-loaded solo runs and `sizes=[K]`.
 
 ## 2026-12-04 · Experiment overrides and cluster profiles
 

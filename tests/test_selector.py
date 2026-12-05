@@ -1,5 +1,6 @@
 import json
 import threading
+from pathlib import Path
 
 import httpx
 import pytest
@@ -12,8 +13,8 @@ from legion.cli import app
 from legion.evidence import load_paths
 from legion.harbor.results import safe_error
 from legion.models import Inference
-from legion.selector import extract, select
-from legion.selector_config import from_run, from_spec
+from legion.selector import choose, extract, select
+from legion.selector_config import from_run, from_spec, selector_timeout
 from tests.conftest import make_spec
 from tests.evidence_helpers import row
 from tests.test_export import trial_result, write
@@ -135,7 +136,203 @@ def test_full_trajectory_precedes_answer(tmp_path):
     write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
         {'source': 'agent', 'message': 'reason ' * 20000}]}))
     candidate, _ = extract(tmp_path, None, [])
-    assert len(candidate) <= 64000 and candidate.endswith('Final answer: 42')
+    assert len(candidate) > 64000 and candidate.endswith('Final answer: 42')
+
+
+def test_atif_extracts_calls_and_bounded_observations_without_agent_prose(tmp_path):
+    write(tmp_path / 'artifacts/app/answer.txt', 'done')
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'user', 'message': 'Try a command'},
+        {'source': 'agent', 'message': '', 'tool_calls': [
+            {'tool_call_id': 'c1', 'function_name': 'maze_move', 'arguments': {'room': 'red'}}],
+         'observation': {'results': [{'source_call_id': 'c1', 'content': [
+             {'type': 'text', 'text': 'FIRST' + 'X' * 8000 + 'LAST'}]}]}},
+        {'source': 'agent', 'message': 'Next step', 'tool_calls': [
+            {'tool_call_id': 'c2', 'function_name': 'maze_look', 'arguments': {}}],
+         'observation': {'results': [{'source_call_id': 'c2', 'content': 'Exit spotted'}]}},
+    ]}))
+    candidate, problem = extract(tmp_path, None, [])
+    assert problem == 'Try a command'
+    assert candidate.startswith('Tool call maze_move: {"room": "red"}\n\nTool observation maze_move: FIRST')
+    assert '[truncated]' in candidate and 'LAST' in candidate
+    assert candidate.count('X') < 4000
+    assert 'Next step\n\nTool call maze_look: {}\n\nTool observation maze_look: Exit spotted' in candidate
+    assert candidate.endswith('Final answer: done')
+
+
+def test_atif_caps_large_tool_arguments(tmp_path):
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [
+        {'source': 'agent', 'tool_calls': [
+            {'function_name': 'write', 'arguments': {'data': 'BEGIN' + 'x' * 20000 + 'END'}}]},
+        {'source': 'agent', 'message': 'Continue', 'observation': 'File saved'},
+    ]}))
+    candidate, _ = extract(tmp_path, 'done', [])
+    assert len(candidate.splitlines()[0]) < 4000
+    assert candidate.startswith('Tool call write: {"data": "BEGIN')
+    assert '[truncated]' in candidate and 'END"}' in candidate
+    assert candidate.endswith('Continue\n\nTool observation: File saved\n\nFinal answer: done')
+
+
+def test_selector_stops_opening_sessions_after_finding_the_missing_problem(tmp_path, monkeypatch):
+    write(tmp_path / 'agent/trajectory.json', json.dumps({'steps': [{'source': 'agent', 'message': 'Candidate'}]}))
+    sessions = tmp_path / 'sessions'
+    first = sessions / 'a.jsonl'
+    write(first, json.dumps({'message': {'role': 'user', 'content': 'The problem'}}))
+    later = (sessions / 'b.jsonl', tmp_path / 'agent/pi/sessions/c.jsonl')
+    for path in later:
+        write(path, '')
+    open_file = Path.open
+
+    def watch_open(path, *args, **kwargs):
+        assert path not in later
+        return open_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', watch_open)
+    assert extract(tmp_path, None, [], sessions=sessions) == ('Candidate', 'The problem')
+
+
+def test_selector_pi_fallback_preserves_ordered_tool_calls_and_results(tmp_path):
+    sessions = tmp_path / 'sessions'
+    messages = [
+        {'role': 'user', 'content': 'Identify the room'},
+        {'role': 'assistant', 'content': [
+            {'type': 'text', 'text': 'I will look'},
+            {'type': 'toolCall', 'id': 'call1', 'name': 'look', 'arguments': {'room': 2}},
+        ]},
+        {'role': 'toolResult', 'toolCallId': 'call1', 'toolName': 'look', 'content': [
+            {'type': 'text', 'text': 'red' + 'x' * 10000 + 'wall'},
+        ]},
+        {'role': 'assistant', 'content': 'The room is red'},
+    ]
+    write(sessions / 'pi.jsonl', '\n'.join(json.dumps({'message': m}) for m in messages))
+    candidate, problem = extract(tmp_path, 'red', [], sessions=sessions)
+    assert problem == 'Identify the room'
+    assert candidate.startswith('I will look\n\nTool call look: {"room": 2}\n\nTool observation look: red')
+    assert '[truncated]' in candidate and candidate.count('x') < 4000
+    assert candidate.endswith('wall\n\nThe room is red\n\nFinal answer: red')
+
+
+@respx.mock
+def test_selector_budget_scales_past_legacy_cap():
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}]})
+    text = 'x' * 70000 + 'DETAIL AT 70000' + 'y' * 90000 + '\nFinal answer: 42'
+    candidates = [(text, 'Independent task')] * 4
+    for window in (None, 262144):
+        inference = Inference(urls=['http://test/v1'], max_tokens=32768, context_window=window)
+        assert choose(candidates, model='m', inference=inference, usage=[]) == 0
+    small, large = [json.loads(call.request.content)['messages'][1]['content'] for call in route.calls]
+    assert 'DETAIL AT 70000' not in small and small.count('Final answer: 42') == 4
+    assert large.count('DETAIL AT 70000') == large.count('Final answer: 42') == 4
+    budget = (262144 - 32768 - 2048) * 2
+    assert budget - 10 < len(large) < budget + 100
+
+
+@respx.mock
+def test_small_selector_context_leaves_room_for_candidate_text():
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}]})
+    inference = Inference(urls=['http://test/v1'], reasoning_effort='off', context_window=4096)
+    candidates = [('1234567890' * 800, 'problem')] * 2
+    assert choose(candidates, model='m', inference=inference, usage=[]) == 0
+    request = json.loads(route.calls[0].request.content)
+    assert request['max_tokens'] == 2048
+    assert 3500 < len(request['messages'][1]['content']) < 3650
+
+
+@respx.mock
+def test_selector_halves_context_without_spending_a_choice_attempt():
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
+        httpx.Response(400, json={'error': {'code': 'context_length_exceeded'}}),
+        httpx.Response(400, text='This model has a maximum context length of 4096 tokens.'),
+        httpx.Response(200, json={'choices': [{'message': {'content': 'Need to check'}}],
+                                  'usage': {'prompt_tokens': 900, 'completion_tokens': 4}}),
+        httpx.Response(400, json={'error': {'message': 'Prompt is longer than the maximum model length'}}),
+        httpx.Response(200, json={'choices': [{'message': {'content': '<choice>2</choice>'}}],
+                                  'usage': {'prompt_tokens': 460, 'completion_tokens': 8}}),
+    ])
+    inference = Inference(urls=['http://test/v1'], api_format='vllm_chat_completions',
+                          context_window=4096, reasoning_effort='off')
+    candidates = [('0123456789' * 2000 + f'\nFinal answer: {n}', 'problem') for n in (10, 20)]
+    usage = []
+    assert choose(candidates, model='m', inference=inference, usage=usage) == 1
+    requests = [json.loads(call.request.content) for call in route.calls]
+    assert [r['max_tokens'] for r in requests] == [2048, 2048, 2048, 128, 128]
+    main = [r['messages'][1]['content'] for r in requests]
+    assert all(2 * len(new) == pytest.approx(len(old), abs=50) for old, new in zip(
+        main[:3], [*main[1:3], main[4]], strict=True))
+    assert main[3] == main[2]
+    assert all('Final answer: 10' in content and 'Final answer: 20' in content for content in main)
+    assert requests[3]['messages'][2:] == requests[4]['messages'][2:]
+    assert requests[4]['messages'][2]['content'] == 'Need to check'
+    assert [call['completion_tokens'] for call in usage] == [4, 8]
+
+
+@pytest.mark.parametrize('status,error', [
+    (400, 'The prompt is longer than the context length of 4096 tokens.'),
+    (413, 'The token count exceeds the configured context length.'),
+    (422, 'Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096.'),
+])
+@respx.mock
+def test_selector_recovers_from_provider_context_errors(status, error):
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
+        httpx.Response(status, json={'error': error}),
+        httpx.Response(200, json={'choices': [{'message': {'content': '<choice>1</choice>'}}]}),
+    ])
+    inference = Inference(urls=['http://test/v1'], context_window=4096, reasoning_effort='off')
+    candidates = [('0123456789' * 800, 'problem')] * 2
+    assert choose(candidates, model='m', inference=inference, usage=[]) == 0
+    original, resized = [json.loads(call.request.content)['messages'][1]['content'] for call in route.calls]
+    assert len(resized) * 2 == pytest.approx(len(original), abs=50)
+
+
+@pytest.mark.parametrize('status', [413, 422])
+@respx.mock
+def test_selector_does_not_resize_on_unrelated_request_errors(status):
+    route = respx.post('http://test/v1/chat/completions').respond(status, json={'error': 'Invalid request'})
+    inference = Inference(urls=['http://test/v1'])
+    with pytest.raises(ValueError, match=fr'HTTP {status}.*Invalid request'):
+        choose([('dense' * 8000, None)] * 2, model='m', inference=inference, usage=[])
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_selector_persists_resized_draw_for_offline_replay(tmp_path):
+    route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
+        httpx.Response(400, text='Please reduce the length of the input prompt or max_tokens.'),
+        httpx.Response(200, json={'choices': [{'message': {'content': '1'}}]}),
+    ])
+    pool = _solo_pool()
+    for candidate in pool:
+        candidate['candidate'] = (candidate['candidate'][0] * 10000, 'problem')
+    cache = tmp_path / 'cache.jsonl'
+    live = select(pool, sizes=[2], model='m', url='http://test/v1', draws=1, cache=cache)
+    assert select(pool, sizes=[2], draws=1, cache=cache, offline=True) == live
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_context_rejection_without_shrinkable_text_remains_a_readable_error():
+    route = respx.post('http://test/v1/chat/completions').respond(400, text='context_length_exceeded')
+    with pytest.raises(ValueError, match='HTTP 400.*context_length_exceeded'):
+        choose([('a', None), ('b', None)], model='m', inference=Inference(urls=['http://test/v1']), usage=[])
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_cache_identity_includes_tool_feedback(tmp_path):
+    route = respx.post('http://test/v1/chat/completions').respond(200, json={
+        'choices': [{'message': {'content': '<choice>1</choice>'}}]})
+    cache, pool = tmp_path / 'cache.jsonl', _solo_pool()
+    path = tmp_path / 'agent/trajectory.json'
+    for feedback in ('first', 'first', 'changed'):
+        write(path, json.dumps({'steps': [{'source': 'agent', 'message': 'Action', 'observation': {
+            'results': [{'content': feedback}]}}]}))
+        pool[0]['candidate'] = extract(tmp_path, None, [])
+        select(pool, sizes=[2], model='m', url='http://test/v1', draws=1, cache=cache)
+    assert route.call_count == 2
+    keys = [json.loads(line).get('key') for line in cache.read_text().splitlines()[1:]]
+    assert len(set(keys)) == 2
 
 
 def test_slurm_selector_metadata_and_invalid_yaml(tmp_path):
@@ -158,6 +355,11 @@ def test_selector_spec_accepts_swarm_and_rejects_disagreeing_roles(tmp_path):
                                    .model_dump(mode='json', exclude_none=True)))
     with pytest.raises(ValueError, match='one model and inference'):
         from_spec(spec)
+
+
+@pytest.mark.parametrize('worker_timeout,expected', [(None, 1800), ('30s', 120), ('20m', 1200)])
+def test_selector_timeout_uses_worker_default_and_floor(worker_timeout, expected):
+    assert selector_timeout(worker_timeout) == expected
 
 
 def test_slurm_selector_reads_substituted_staged_spec(tmp_path):
@@ -194,13 +396,16 @@ def test_selector_retries_and_counts_both_calls(monkeypatch):
     route = respx.post('http://test/v1/chat/completions').mock(side_effect=[
         httpx.Response(429, headers={'Retry-After': '0'}),
         httpx.Response(200, json={'choices': [{'message': {'content': 'invalid'}}],
-                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10}}),
+                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10,
+                                            'prompt_tokens_details': {'cached_tokens': 40}}}),
         httpx.Response(200, json={'choices': [{'message': {'content': '1'}}],
-                                  'usage': {'prompt_tokens': 100, 'completion_tokens': 10}})])
+                                  'usage': {'prompt_tokens': 130, 'completion_tokens': 10,
+                                            'prompt_tokens_details': {'cached_tokens': 0}}})])
     result = select(_solo_pool(), sizes=[2], model='m', url='http://test/v1', draws=1,
-                    prefill_rate=100, decode_rate=10)
+                    prefill_rate=100, decode_rate=10, timeout=360)
     assert route.call_count == 3
-    assert result['sizes'][2]['latency_s']['mean'] == pytest.approx(6)
+    assert all(call.request.extensions['timeout']['read'] == 360 for call in route.calls)
+    assert result['sizes'][2]['latency_s']['mean'] == pytest.approx(5.3)
     assert result['sizes'][2]['output_tokens'] == 50
 
 
@@ -247,6 +452,7 @@ def test_multiple_endpoints_and_tagged_reasoning():
     assert result['sizes'][2]['accuracy']['mean'] is not None
     assert {url for url, _ in bodies} == {'http://a/v1/chat/completions', 'http://b/v1/chat/completions'}
     assert all(body['chat_template_kwargs'] == {'enable_thinking': False} for _, body in bodies)
+    assert all(body['max_tokens'] == 2048 for _, body in bodies)
 
 
 @respx.mock
@@ -318,6 +524,8 @@ task:
   selector: sample
   revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 model: test-model
+workers:
+  turn_timeout: 20m
 inference:
   urls: [http://test/v1]
   api_key_env: UNUSUAL_SELECTOR_CREDENTIAL
@@ -325,6 +533,7 @@ inference:
     secret = 'some-secret-credential-123'
     monkeypatch.setenv('UNUSUAL_SELECTOR_CREDENTIAL', secret)
     def fail(*args, **kwargs):
+        assert kwargs['timeout'] == 1200
         raise ValueError(f'client setup failed: {secret}')
     monkeypatch.setattr('legion.selector.httpx.Client', fail)
     result = CliRunner().invoke(app, ['results', str(out), '--select', '2', '--selector-spec', str(spec)])

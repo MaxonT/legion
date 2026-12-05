@@ -1291,6 +1291,40 @@ class ComputeSpec(BaseModel):
         return Liveness(*(parse_duration(v or d).total_seconds() for v, d in zip(keys, dflt)))
 
 
+EvalMode = Literal["parallel", "serial", "team"]
+
+
+class RunSelector(BaseModel):
+    """A controller-side choice among the finished Trials of a parallel run."""
+
+    model_config = {"extra": "forbid"}
+
+    model: str | None = None
+    inference: Inference | None = None
+    artifact: list[str] = Field(default_factory=list)
+
+    @field_validator("model")
+    @classmethod
+    def _model(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("selector.model must be non-empty")
+        return value.strip() if value is not None else None
+
+    @field_validator("artifact")
+    @classmethod
+    def _artifact(cls, paths: list[str]) -> list[str]:
+        if any(not p.strip().strip("/") or ".." in p.split("/") for p in paths):
+            raise ValueError("selector.artifact must name files inside the Trial")
+        return paths
+
+    def check_inference(self, inherited: Inference) -> None:
+        block = self.inference or inherited
+        if self.inference is not None and block.hf_jobs is not None:
+            raise ValueError("selector.inference: use existing endpoints or inherit the workers' hf_jobs")
+        if block.api_format not in ("openai_chat_completions", "vllm_chat_completions"):
+            raise ValueError("selector requires Chat Completions inference")
+
+
 class SwarmSpec(BaseModel):
     swarm: str
     # Billing account for Jobs, sandboxes and router calls. Empty: each token's account;
@@ -1300,6 +1334,8 @@ class SwarmSpec(BaseModel):
     # Where the types' models run (design.md 'Inference'), unless a type sets its own
     inference: Inference = Field(default_factory=Inference)
     stop_on_success: bool = False
+    mode: EvalMode | None = None
+    selector: RunSelector | None = None
     types: dict[str, TypeSpec]
     # The tools folder, relative to the spec file; None: `tools/` next to it.
     # Read by `legion launch` only.
@@ -1351,6 +1387,24 @@ class SwarmSpec(BaseModel):
                 new.context_window = old.context_window
                 if new.inference.hf_jobs is not None:
                     new.inference = new.inference.model_copy(update={"urls": old.inference.urls})
+        if self.mode == "parallel" and (
+                len(self.types) != 1 or self.spawn or self.comms or self.world
+                or any(ts.replicas < 2 or ts.replicas_ramp or not ts.loop or not ts.harbor
+                       or ts.harbor.resources for ts in self.types.values())):
+            raise ValueError("parallel mode requires one fixed Harbor type with at least two agents, "
+                             "a loop, and no shared resources or spawn")
+        if self.mode == "parallel" and any(ts.harbor.team or ts.harbor.roster for ts in self.types.values()):
+            raise ValueError("parallel mode does not use team instructions or a shared roster")
+        if self.mode == "serial" and (self.spawn or sum(t.replicas for t in self.types.values()) != 1
+                                      or any(t.replicas_ramp for t in self.types.values())):
+            raise ValueError("serial mode requires one fixed agent")
+        if self.selector is not None:
+            if self.mode != "parallel" or self.stop_on_success:
+                raise ValueError("selector requires parallel mode with stop_on_success disabled")
+            ts = next(iter(self.types.values()))
+            self.selector.check_inference(ts.resolved_model.inference)
+            if self.compute.kind != "local" and not self.bucket_id:
+                raise ValueError("a remote parallel selector requires bucket_id")
         for type_name, ts in self.types.items():
             cap = ts.loop.while_.agent_usd if ts.loop else None
             if isinstance(cap, dict) and agent_cap(ts) is None:
@@ -1450,6 +1504,12 @@ class SwarmSpec(BaseModel):
                     raise ValueError(
                         f"{r.provider_name}.urls: {url} would be each worker's own node under "
                         "compute slurm: list the server node's address")
+        if self.selector and self.selector.inference:
+            for url in self.selector.inference.urls or []:
+                if kind == "hf-jobs" and private_url(url):
+                    raise ValueError("selector.inference.urls: the HF Jobs controller needs a public URL")
+                if kind == "slurm" and loopback_url(url):
+                    raise ValueError("selector.inference.urls: use the server node's address for Slurm")
         return self
 
     def inference_blocks(self) -> dict[str, Inference]:
@@ -2088,6 +2148,8 @@ class LoopMeta(BaseModel):
 
     kind: Literal["loop", "final"]
     final_id: str | None = None  # identifies one final round across retries and worker moves
+    final_agents: list[str] | None = None  # participants at the loop stop
+    message_ids: list[int] | None = None  # messages delivered by this wake or notice
     type: str
     round: int | None = None  # None: the worker numbers it (its own next round)
     started_at: datetime | None = None  # when the loop started, for {elapsed}
@@ -2102,8 +2164,10 @@ class LoopMeta(BaseModel):
     @model_serializer(mode="wrap")
     def _dump(self, handler):
         out = handler(self)
-        if isinstance(out, dict) and out.get("final_id") is None:
-            out.pop("final_id", None)
+        if isinstance(out, dict):
+            for key in ("final_id", "final_agents", "message_ids"):
+                if out.get(key) is None:
+                    out.pop(key, None)
         return out
 
 

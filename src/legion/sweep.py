@@ -129,6 +129,7 @@ class Plan:
     source_hash: str
     credentials: tuple[str, ...] = field(repr=False)
     overrides: dict[str, Any] = field(default_factory=dict, repr=False)
+    token_evidence: Path | None = None
 
 
 def _selector_cells(config: SelectorConfig, cells: list[Cell]) -> tuple[list[Cell], list[Cell]]:
@@ -251,8 +252,79 @@ def _sweep_error(exc: BaseException, credentials: tuple[str, ...]) -> str:
     return safe_error(ValueError(details), credentials)
 
 
+def _team_token_budgets(path: Path) -> tuple[Path, dict[str, tuple[str, Any]]]:
+    """One team arm's task-level output totals from an export."""
+    # Only token-matched plans need the export reader.
+    from legion import evidence
+
+    if path.is_dir():
+        candidates = (path / "summary.json", path / "index.jsonl")
+        source = next((file for file in candidates if file.is_file()), None)
+    else:
+        source = path if path.name in ("summary.json", "index.jsonl") and path.is_file() else None
+    if source is None:
+        raise ValueError(f"--match-tokens {path}: expected an export with summary.json or index.jsonl")
+    if source.name == "index.jsonl":
+        doc = evidence.summarize(evidence.load_paths([source]), draws=1)
+    else:
+        doc = json.loads(source.read_text())
+    items = doc.get("per_task") if isinstance(doc, dict) else None
+    arms = doc.get("arms", {}) if isinstance(doc, dict) else {}
+    if not isinstance(items, list) or not isinstance(arms, dict) or any(
+            not isinstance(row, dict) or not isinstance(row.get("arms"), dict) for row in items):
+        raise ValueError(f"--match-tokens {source}: invalid task-level export summary")
+    names = set(arms) | {name for row in items for name in row["arms"]}
+    teams = set()
+    for name in names:
+        metadata = arms.get(name)
+        kind = metadata.get("kind") if isinstance(metadata, dict) else None
+        if kind == "team" or (kind in (None, name) and re.fullmatch(r"team(?:@\d+)?", name, re.IGNORECASE)):
+            teams.add(name)
+    if len(teams) != 1:
+        raise ValueError(f"--match-tokens {source}: expected a single unambiguous team arm")
+    team = next(iter(teams))
+    budgets = {}
+    for row in items:
+        if team not in row["arms"]:
+            continue
+        task, metrics = row.get("task"), row["arms"][team]
+        if not isinstance(task, str) or not task.rsplit("/", 1)[-1] or not isinstance(metrics, dict):
+            raise ValueError(f"--match-tokens {source}: invalid task or team metrics")
+        leaf = task.rsplit("/", 1)[-1]
+        if leaf in budgets:
+            raise ValueError(f"--match-tokens {source}: ambiguous task {leaf!r} ({budgets[leaf][0]!r}, {task!r})")
+        budgets[leaf] = task, metrics.get("output_tokens")
+    return source, budgets
+
+
+def _match_cell_tokens(raw: dict, rendered: dict, budgets: dict[str, tuple[str, Any]]) -> None:
+    task_spec = rendered.get("task")
+    task = task_spec.get("selector") if isinstance(task_spec, dict) else None
+    if not isinstance(task, str) or not task:
+        raise ValueError("--match-tokens requires a single task.selector per sweep cell")
+    match = budgets.get(task.rsplit("/", 1)[-1])
+    if match is None or ("/" in task and task != match[0]):
+        raise ValueError(f"--match-tokens: task {task!r} is missing from the team export")
+    count = match[1]
+    if type(count) not in (int, float) or not math.isfinite(count) or count <= 0:
+        raise ValueError(f"--match-tokens: task {task!r} requires positive output_tokens")
+    agents = rendered.get("agents")
+    roles = agents.get("roles") if isinstance(agents, dict) else None
+    role_loops = ([name for name, role in roles.items() if isinstance(role, dict) and role.get("loop") is not None]
+                  if isinstance(roles, dict) else [])
+    loop = roles[role_loops[0]]["loop"] if len(role_loops) == 1 else rendered.get("loop")
+    if not isinstance(loop, dict) or not isinstance(loop.get("while"), dict):
+        raise ValueError(f"--match-tokens: task {task!r} requires loop.while")  # noqa: TRY004
+    final_spec = loop.get("final")
+    final = final_spec.get("agent_output_tokens") if isinstance(final_spec, dict) else None
+    if final is not None and (type(final) is not int or final < 1):
+        raise ValueError(f"--match-tokens: task {task!r} has invalid loop.final.agent_output_tokens")
+    target = raw["agents"]["roles"][role_loops[0]] if len(role_loops) == 1 else raw
+    target["loop"]["while"]["agent_output_tokens"] = max(1, round(count) - (final or 0))
+
+
 def make_plan(path: Path, *, profile: str | Path | None = None, secrets_file: Path | None = None,
-              overrides: dict[str, Any] | None = None) -> Plan:
+              overrides: dict[str, Any] | None = None, match_tokens: Path | None = None) -> Plan:
     """Expand and validate a matrix without contacting a controller, Hub or scheduler."""
     profile = profile_path(profile)
     env = dict(os.environ)
@@ -268,24 +340,36 @@ def make_plan(path: Path, *, profile: str | Path | None = None, secrets_file: Pa
         credentials += tuple(file_values.values())
         env.update(file_values)
     try:
-        return _plan(path, profile, secrets_file, env, credentials, overrides or {})
+        return _plan(path, profile, secrets_file, env, credentials, overrides or {}, match_tokens)
     except (OSError, TypeError, ValueError) as exc:
         raise ValueError(_sweep_error(exc, credentials)) from None
 
 
 def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
-          env: dict[str, str], credentials: tuple[str, ...], overrides: dict[str, Any]) -> Plan:
+          env: dict[str, str], credentials: tuple[str, ...], overrides: dict[str, Any],
+          match_tokens: Path | None = None) -> Plan:
     if "name" in overrides:
         raise ValueError("--name: sweep assigns a unique name to each attempt")
     config_data = _yaml(path)
     if config_data.get('selector') is not None:
         config_data['selector'] = substitute(config_data['selector'], env)
+    matrix = config_data.get('matrix')
+    if isinstance(matrix, dict):
+        # A shared axis file lets single-mode sweeps use the same pinned task list.
+        config_data['matrix'] = {axis: _yaml(path.parent / choices) if isinstance(choices, str)
+                                 else choices for axis, choices in matrix.items()}
     config = SweepConfig.model_validate(config_data)
     if config.selector:
         cache = Path(config.selector.cache)
         if cache.is_absolute() or not cache.parts or '..' in cache.parts or not config.selector.cache.strip():
             raise ValueError('selector.cache must be a relative file path inside the sweep root')
     source = (path.parent / config.spec).resolve()
+    token_evidence, budgets = None, None
+    if match_tokens is not None:
+        match_tokens = match_tokens.expanduser().resolve()
+        evidence_file, budgets = _team_token_budgets(match_tokens)
+        token_evidence = evidence_file if match_tokens == source.parent else match_tokens
+    excluded = tuple(p for p in (secrets_file, token_evidence) if p is not None)
     base = _yaml(source)
     base = overlay(base, config.overrides, delete_none=True)
     if is_yaml(profile):
@@ -293,7 +377,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / "experiment"
         rundir.copy_experiment(source.parent, stage, rundir.InitReport(),
-                               need=source.name, exclude=secrets_file)
+                               need=source.name, exclude=excluded)
         source_hash = _tree_hash(stage)
     axes = sorted(config.matrix)
     for axis in axes:
@@ -311,6 +395,8 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         raw = overlay(raw, overrides, delete_none=True)
         # The actual attempt gets its own name, independent of any name in the base spec.
         raw = deepcopy({**raw, "name": f"sweep-{key}"})
+        if budgets is not None:
+            _match_cell_tokens(raw, substitute(raw, env), budgets)
         spec = Spec.model_validate(substitute(raw, env))
         dependencies = _bind_dependencies(raw, spec, source.parent, secrets_file)
         spec = Spec.model_validate(substitute(raw, env))
@@ -324,9 +410,11 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         else:
             dependency_hash = _digest({})
         roles = spec.roles()
-        if (spec.compute.kind != "slurm" or spec.spawn or spec.stop_on_success
+        if budgets is not None and (len(roles) != 1 or next(iter(roles.values())).count != 1):
+            raise ValueError(f"--match-tokens {labels}: each sweep cell must have one agent")
+        if (spec.compute.kind != "slurm" or spec.spawn
                 or any(role.ramp is not None or role.count == 0 for role in roles.values())):
-            raise ValueError(f"{labels}: sweeps need a fixed-team Slurm spec that grades every agent")
+            raise ValueError(f"{labels}: sweeps need a fixed-team Slurm spec")
         models = [spec.inference, *(role.inference for role in roles.values())]
         if any(inference and inference.hf_jobs for inference in models) and config.selector is None:
             raise ValueError(f"{labels}: provide existing inference endpoints for a sweep")
@@ -346,7 +434,7 @@ def _plan(path: Path, profile: Path | None, secrets_file: Path | None,
         fingerprint_config.pop('selector')  # Existing sweeps retain their resume fingerprint.
     fingerprint = _digest([fingerprint_config, [c.fingerprint for c in cells],
                            hashlib.sha256(profile.read_bytes()).hexdigest() if profile else None])
-    return Plan(config, source, cells, fingerprint, source_hash, credentials, deepcopy(overrides))
+    return Plan(config, source, cells, fingerprint, source_hash, credentials, deepcopy(overrides), token_evidence)
 
 
 class Attempt(BaseModel):
@@ -365,6 +453,7 @@ class Attempt(BaseModel):
     run_id: str | None = None
     attempt: int | None = None
     stuck_ended: bool = False  # ended by stuck_timeout after every loop stopped (scoreable if verified)
+    success: dict[str, str] | None = None  # the controller's accepted agent and Trial ID
     drained: bool = False  # worker release and drain completed
     selector_server_held: bool = False  # the controller must remain live until selection
     selector_server_jobs: list[str] = Field(default_factory=list)
@@ -402,7 +491,8 @@ def _prepare(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_fi
     with tempfile.TemporaryDirectory(dir=run) as temporary:
         stage = Path(temporary) / rundir.EXPERIMENT
         rundir.copy_experiment(plan.source.parent, stage, rundir.InitReport(),
-                               need=plan.source.name, exclude=secrets_file)
+                               need=plan.source.name,
+                               exclude=tuple(p for p in (secrets_file, plan.token_evidence) if p is not None))
         if _tree_hash(stage) != plan.source_hash:
             raise ValueError("experiment files changed since the sweep was planned")
         staged_deps = Path(temporary) / "dependencies"
@@ -746,7 +836,7 @@ def drain_wait(spec: SwarmSpec | None) -> float:
     return max(_DRAIN_TIMEOUT, spec.stop_grace + DRAIN_HEADROOM_S)
 
 
-def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = False) -> None:
+def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = False, select: bool = False) -> None:
     if attempt.failure == "controller_lost":
         _teardown_attempt_jobs(run, attempt, stop)
         return
@@ -761,7 +851,8 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
         _save(run, attempt)
         _teardown_attempt_jobs(run, attempt, stop)
         return
-    deadline = time.monotonic() + drain_wait(ops.live_spec(api, run.name))
+    live_spec = ops.live_spec(api, run.name)
+    deadline = time.monotonic() + drain_wait(live_spec)
 
     def progress(_):
         _check_stop(stop)
@@ -769,7 +860,7 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
             raise _Paused("workers are still draining; resume to check again")
 
     try:
-        if not status.get("released"):
+        if not status.get("released") and not attempt.success:
             api.stop(
                 run.name,
                 release=True,
@@ -779,6 +870,18 @@ def _drain(run: Path, attempt: Attempt, stop: Event, *, keep_servers: bool = Fal
         if ops.release_wait(api, run.name, progress=progress):
             attempt.failure = "unsynced_workers"
             _save(run, attempt)
+        if select and not attempt.failure and not attempt.stuck_ended:
+            try:
+                worker = next(iter(live_spec.types.values()), None) if live_spec else None
+                result = api.finalize_selection(run.name, turn_timeout=worker.turn_timeout if worker else None)
+                if not result.get("recorded"):
+                    raise ClientError("the controller did not record selector calls")
+            except ClientError as exc:
+                # The client retries transient gateway failures first. A failed selector then
+                # takes the sweep's infrastructure retry path, after cleanly ending this attempt.
+                attempt.failure = "selector_failed"
+                attempt.note = exc.detail or str(exc)
+                _save(run, attempt)
         if keep_servers and not attempt.failure:
             attempt.selector_server_held = True
         elif attempt.selector_server_held:
@@ -894,34 +997,34 @@ def _account_workers(run: Path, attempt: Attempt, stop: Event) -> bool:
         _check_stop(stop, _POLL)
 
 
-def _results_present(run: Path, agents: list[str], expected: int) -> bool:
-    root = run / "results" / run.name
-    trials: dict[str, list[Path]] = {}
-    for path in root.glob("*/trials/*"):
-        if path.is_dir():
-            trials.setdefault(path.parents[1].name, []).append(path)
-    if len(trials) != expected or sorted(trials) != agents:
+def _recover_success_workers(run: Path, attempt: Attempt) -> None:
+    """A success can drain a worker before the driver first sees its Slurm job ID."""
+    for worker, launches in results._incarnations(run / "results" / run.name / results.WORKERS).items():
+        if len(launches) == 1 and launches[0].exit == "drained" and launches[0].job_id:
+            launch = launches[0]
+            attempt.workers.setdefault(worker, launch.job_id)
+            attempt.agents = sorted(set(attempt.agents) | set(launch.agents))
+    _save(run, attempt)
+
+
+def _results_present(run: Path, agents: list[str], expected: int,
+                     success: dict[str, str] | None = None) -> bool:
+    trials = {name: own for name, own in results._trials(run, run / "results" / run.name).items() if own}
+    if not trials or trials.keys() - set(agents) or len(trials) > expected:
         return False
-
-    def trial_number(path: Path) -> int:
-        match = re.search(r"(?:^|-)t(\d+)$", path.name)
-        return int(match[1]) if match else 0
-
-    for paths in trials.values():
-        path = max(paths, key=trial_number) / "result.json"
-        try:
-            row = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return False
-        verifier = row.get("verifier_result") if isinstance(row, dict) else None
-        rewards = verifier.get("rewards") if isinstance(verifier, dict) else None
-        steps = (row.get("step_results") or []) if isinstance(row, dict) else []
-        if (not isinstance(rewards, dict) or not rewards or row.get("exception_info")
-                or not isinstance(steps, list)
-                or any(not isinstance(step, dict) or step.get("exception_info") for step in steps)
-                or any(type(v) not in (int, float) or not math.isfinite(v) for v in rewards.values())):
-            return False
-    return True
+    ungraded = {agent: own[-1] for agent, own in trials.items() if not own[-1].outcome.completed}
+    if success is None:
+        return not ungraded and len(trials) == expected and trials.keys() == set(agents)
+    winner = next((trial for trial in trials.get(success["agent"], ())
+                   if trial.name == success["trial_id"] and trial.outcome.completed), None)
+    if winner is None or success["agent"] in ungraded:
+        return False
+    if len(trials) == expected and not ungraded:
+        return True
+    # An actual win can end peers before their Trials start or while they are being cancelled.
+    return (winner.reward is not None and winner.reward >= 1
+            and all(trial.exception_type == "CancelledError" or trial.result_sha256 is None
+                    for trial in ungraded.values()))
 
 
 def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secrets_file: Path | None,
@@ -1011,7 +1114,11 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
             try:
                 status = _running_status(api, run, stop)
                 _remember(run, attempt, api)
-                finished = _finished(status, cell.agents)
+                success = status.get("success") if cell.spec.stop_on_success else None
+                if isinstance(success, dict) and all(isinstance(success.get(k), str) and success[k]
+                                                     for k in ("agent", "trial_id")):
+                    attempt.success = {k: success[k] for k in ("agent", "trial_id")}
+                finished = bool(attempt.success) or _finished(status, cell.agents)
                 if not finished and _stuck_after_loop(
                     status, cell.agents, time.time(), plan.config.stuck_timeout
                 ):
@@ -1027,7 +1134,7 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
                     attempt.failure = "run_timeout"
                 elif status.get("released") and not finished:
                     attempt.failure = "released_before_completion"
-                elif finished and any(
+                elif finished and not attempt.success and any(
                     agent.get("done_reason") == "errors"
                     for loop in api.loops(run.name) for agent in (loop.get("per_agent") or {}).values()
                 ):
@@ -1049,14 +1156,17 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         managed = any(block and block.hf_jobs for block in
                       [cell.spec.inference, *(r.inference for r in cell.spec.roles().values())])
         solo_cells = _selector_cells(plan.config.selector, plan.cells)[0] if plan.config.selector else []
-        _drain(run, attempt, stop, keep_servers=bool(managed and cell in solo_cells and not attempt.failure))
+        _drain(run, attempt, stop, keep_servers=bool(managed and cell in solo_cells and not attempt.failure),
+               select=cell.spec.selector is not None)
         if attempt.failure == "controller_lost":
             _teardown_attempt_jobs(run, attempt, stop)
         else:
+            if attempt.success:
+                _recover_success_workers(run, attempt)
             clean = _account_workers(run, attempt, stop)
             if not attempt.failure and not clean:
                 attempt.failure = "worker_accounting_failed"
-            if not attempt.failure and not _results_present(run, attempt.agents, cell.agents):
+            if not attempt.failure and not _results_present(run, attempt.agents, cell.agents, attempt.success):
                 attempt.failure = "missing_or_failed_trials"
             if attempt.failure and attempt.selector_server_held:
                 _release_selector_server(run, attempt)
@@ -1065,11 +1175,9 @@ def _run_attempt(plan: Plan, cell: Cell, run: Path, profile: Path | None, secret
         else:
             attempt.phase = "infrastructure_failure" if attempt.failure else "completed"
         _clear_preparation(attempt)
-        attempt.note = (
-            "ended stuck agent(s) after loop stopped"
-            if (not attempt.failure and attempt.stuck_ended)
-            else None
-        )
+        if attempt.failure != "selector_failed":
+            attempt.note = ("ended stuck agent(s) after loop stopped"
+                            if not attempt.failure and attempt.stuck_ended else None)
         _save(run, attempt)
         return True
     except Exception as exc:
@@ -1362,6 +1470,7 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     # Only sweeps with selection need the evidence and selector modules.
     from legion import evidence, export
     from legion.selector import select
+    from legion.selector_config import selector_timeout
 
     cfg = plan.config.selector
     solo_cells, _ = _selector_cells(cfg, plan.cells)
@@ -1386,11 +1495,14 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     role = roles[0]
     model = cfg.model or role.model or first.model
     inference = cfg.inference or role.inference or first.inference
+    timeout = selector_timeout((role.workers and role.workers.turn_timeout) or first.workers.turn_timeout)
     for cell in solo_cells[1:]:
         other_roles = list(cell.spec.roles().values())
         if len(other_roles) != 1:
             raise ValueError('selector: solo cell must contain one role')
         other = other_roles[0]
+        timeout = max(timeout, selector_timeout((other.workers and other.workers.turn_timeout)
+                                                or cell.spec.workers.turn_timeout))
         if (cfg.model is None and (other.model or cell.spec.model) != model or
                 cfg.inference is None and (other.inference or cell.spec.inference) != inference):
             raise ValueError('selector: solo cells disagree on model/inference; set selector overrides')
@@ -1417,7 +1529,8 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
     solo_runs = evidence.runs(solo_rows, 1.0, selection=True)
     def calculate(options):
         return select(solo_runs, sizes=[cfg.size], seed=cfg.seed, **options)
-    options = {'model': model, 'inference': inference, 'cache': cache, 'draws': cfg.draws, 'env': env}
+    options = {'model': model, 'inference': inference, 'cache': cache, 'draws': cfg.draws, 'env': env,
+               'timeout': timeout}
     from legion.selector import cache_config, cache_inference
 
     # A complete cache needs no endpoint or credentials, regardless of provider.

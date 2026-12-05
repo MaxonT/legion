@@ -146,7 +146,7 @@ and [loops and budgets](docs/loop.md). Use [HF Jobs](docs/deploy-job.md) or
 | [programbench](experiments/programbench/) | Agents reconstruct a CLI program, sharing findings and code through a board and HF repository. |
 | [pybot](experiments/pybot/) | Agents on HF Jobs build a Python chatbot through a shared repository world, with different roles and board channels. |
 | [s3-aggregation](experiments/s3-aggregation/team.yaml) | Four agents in HF Sandboxes, each with its own task and private number, list the team's numbers. Private s³ task dataset; see [setup](docs/tasks.md#s3-aggregation). |
-| [s3-maze](experiments/s3-maze/team.yaml) | Four agents on the HF cluster search their own copies of one maze for its exit, sharing a board; the first one out ends the run. Private s³ task dataset; see [setup](docs/tasks.md#s3-maze). |
+| [s3-maze](experiments/s3-maze/README.md) | Search 32 pinned mazes with one agent, independent parallel agents, or a team sharing a board. Private s³ task dataset; see [setup](docs/tasks.md#s3-maze). |
 
 Each folder includes configuration and launch instructions.
 
@@ -203,7 +203,7 @@ Spec fields can be supplied on `launch`, `init`, `update`, `serve`, and `sweep` 
 Overrides replace values before environment placeholders are expanded. For example:
 
 ```sh
-uv run legion launch experiments/aops-math/spec.yaml --dry-run --json \
+uv run legion launch experiments/aops-math/team.yaml --dry-run --json \
   --model Qwen/Qwen3.5-9B --inference.urls http://host:8000/v1 \
   --task.selector math-1e0f5b785c687e40
 uv run legion spec schema loop.final --json
@@ -240,7 +240,7 @@ and its matrix settings after it.
 For example, preview a Slurm run and an HF Jobs run without starting either:
 
 ```sh
-uv run legion launch experiments/aops-math/spec.yaml --profile hfc-slurm --dry-run --json \
+uv run legion launch experiments/aops-math/team.yaml --profile hfc-slurm --dry-run --json \
   --inference.urls http://model-host:8000/v1 --task.selector math-1e0f5b785c687e40
 uv run legion launch experiments/mini-swarm/team.yaml --resources.message_board.space_id example-board \
   --profile hf-jobs --dry-run --json

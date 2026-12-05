@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-import math
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -47,6 +46,10 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         doc = json.loads(summary_path.read_text()) if has_summary else None
         if has_summary and (not isinstance(doc, dict) or doc.get('format') != 'legion-summary/1'):
             raise ValueError(f'{summary_path}: unknown summary format')
+        if doc:
+            if not isinstance(doc.get('rates'), dict):
+                raise ValueError(f'{summary_path}: latency rates must be an object')
+            doc['rates'] = latency.recorded_rates(doc['rates'])
         matches_metric = doc is not None and doc.get('metric', 'accuracy') == metric
         if has_summary and not matches_metric and not (summary_path.parent / 'index.jsonl').is_file():
             raise ValueError(f'{summary_path}: --metric {metric} requires the accompanying index.jsonl')
@@ -58,9 +61,10 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
                 raise ValueError(f'{path}: no {group_by!r} axis in export')
             if group_by != 'arm':
                 rows = [{**r, 'axes': {**(r.get('axes') or {}), 'arm': (r.get('axes') or {}).get(group_by, 'default')}} for r in rows]
-            existing = (doc or {}).get('rates') or {}
-            pr = prefill_rate if prefill_rate is not None else existing.get('prefill_rate', latency.PREFILL_RATE)
-            dr = decode_rate if decode_rate is not None else existing.get('decode_rate', latency.DECODE_RATE)
+            existing = (doc or {}).get('rates') or evidence.replay_rates(rows, rerating=(
+                prefill_rate is not None and decode_rate is not None))
+            pr = prefill_rate if prefill_rate is not None else existing['prefill_rate']
+            dr = decode_rate if decode_rate is not None else existing['decode_rate']
             if prefill_rate is not None or decode_rate is not None:
                 rows = evidence.rerate(rows, prefill_rate=pr, decode_rate=dr)
             data = evidence.summarize(rows, metric=metric, prefill_rate=pr, decode_rate=dr)
@@ -68,19 +72,25 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
             raise ValueError('exports have different rates; provide --prefill-rate and --decode-rate')
         rates = data['rates']
         original_arms = list(data['arms'])
-        if label is not None and len(original_arms) != 1:
+        groups = {value.get('group', arm) for arm, value in data['arms'].items()}
+        if label is not None and len(groups) != 1:
             raise ValueError(f'{path}: a named arm must contain exactly one arm')
         if vote or select:
             records = evidence.load_paths([path], selector_artifacts=(selector_artifacts or []) if select else None)
+            records = [r for r in records if r.get('mode') != 'parallel']
             if prefill_rate is not None or decode_rate is not None:
                 records = evidence.rerate(records, prefill_rate=data['rates']['prefill_rate'], decode_rate=data['rates']['decode_rate'])
             if group_by != 'arm':
                 records = [{**r, 'axes': {**(r.get('axes') or {}), 'arm': (r.get('axes') or {}).get(group_by, 'default')}} for r in records]
             derived_kinds |= _derived(data, evidence.runs(records, 1.0, selection=bool(select)), vote or [], select or [],
                                       selector_cache, selector_spec, selector_draws or 4, seed or 0)
-        def arm_name(arm, original_arms=original_arms, label=label, path=path):
+        def arm_name(arm, original_arms=original_arms, label=label, path=path, arms=data['arms']):
             original = next((a for a in sorted(original_arms, key=len, reverse=True) if arm == a or arm.startswith(a + ' ')), arm)
             prefix = label or (((path.parent.name if path.is_file() else path.name) or 'default') if original == 'default' else original)
+            if label is not None and original in arms and arms[original].get('group'):
+                group = arms[original]['group']
+                suffix = original.removeprefix(group + ' ') if original != group else ''
+                return ' '.join(filter(None, (label, suffix + arm[len(original):])))
             return prefix + arm[len(original):]
         names = {arm: arm_name(arm) for arm in data['arms']}
         for old, new in names.items():
@@ -95,7 +105,9 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         raise ValueError('no eligible solo runs for the requested vote or selection sizes')
     if not all_arms:
         raise ValueError('no scored task evidence in exports')
-    baseline = next(iter(all_arms)) if baseline is None else baseline
+    if baseline is None:
+        baseline = next((arm for arm, value in all_arms.items() if value.get('kind') == 'solo'),
+                        next(iter(all_arms)))
     if baseline not in all_arms:
         raise ValueError(f'unknown baseline {baseline!r}')
     pairs = []
@@ -108,12 +120,11 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         differences = [b[metric] - a[metric] for a, b in paired_rows
                        if a.get(metric) is not None and b.get(metric) is not None]
         latency_rows = [(a['latency_s'], b['latency_s']) for a, b in paired_rows if a.get('latency_s') is not None and b.get('latency_s') is not None]
-        speedups = [a / b for a, b in latency_rows if b > 0 and math.isfinite(a / b)]
         pairs.append({'baseline': left, 'arm': right, 'paired_tasks': len(left_tasks & right_tasks),
                       'baseline_only_tasks': len(left_tasks - right_tasks), 'arm_only_tasks': len(right_tasks - left_tasks),
                       metric: stats.paired(differences) if differences else None,
                       'latency': stats.paired([a - b for a, b in latency_rows]) if latency_rows else None,
-                      'speedup': stats.summary(speedups)})
+                      'speedup': stats.speedup(latency_rows)})
     return {'format': 'legion-summary/1', 'rates': rates, 'baseline': baseline, 'arms': all_arms,
             'pairwise': pairs, 'per_task': [{'task': task, 'arms': value} for task, value in sorted(tasks.items())],
             **({'metric': metric} if metric == 'reward' else {})}
@@ -128,7 +139,7 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
     made = set()
     groups = defaultdict(list)
     for run in runs:
-        groups[str(run.get('axes', {}).get('arm') or 'default')].append(run)
+        groups[str(run.get('axes', {}).get('arm') or run.get('mode') or 'default')].append(run)
     aligned = {item['task']: item['arms'] for item in data['per_task']}
     for arm, pool in groups.items():
         if any(len(run['votes']) != 1 for run in pool):
@@ -141,8 +152,8 @@ def _derived(data: dict, runs: list[dict], vote_sizes: list[int], select_sizes: 
             options = {'cache': cache, 'offline': spec is None, 'draws': draws}
             if spec is not None:
                 # The spec loader is needed only for live selection.
-                from legion.selector_config import from_spec
-                options['model'], options['inference'] = from_spec(spec)
+                from legion.selector_config import request_from_spec
+                options['model'], options['inference'], options['timeout'] = request_from_spec(spec)
             chosen = select(pool, sizes=select_sizes, seed=seed, prefill_rate=data['rates']['prefill_rate'],
                             decode_rate=data['rates']['decode_rate'], **options)
             for size in select_sizes:

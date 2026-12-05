@@ -213,7 +213,9 @@ class FakeEnv:
         sessions.mkdir(parents=True, exist_ok=True)
         with (sessions / "s.jsonl").open("a") as out:
             # the prompt too: the tiny runs' "what the model was told" (tests/tinyrun.py)
-            out.write(json.dumps({"call": n, "prompt": prompt}) + "\n")
+            out.write(json.dumps({"call": n, "prompt": prompt, "type": "message",
+                                  "timestamp": int(time.time() * 1000),
+                                  "message": message}) + "\n")
         return ExecResult(return_code=0)
 
 
@@ -1188,6 +1190,8 @@ async def test_keep_sessions_copies_changed_files_only(fakes, tmp_path, monkeypa
     os.mkfifo(sessions / "fifo.jsonl")  # or a FIFO
     a.trial.agent.keep_sessions()
     assert sorted(p.name for p in (a.home / "sessions").rglob("*")) == ["s.jsonl"]
+    assert (a.home / legion_agent.MISSING_SESSIONS).is_file()
+    assert (a.home / legion_agent.MISSING_SESSIONS) in a.artifact_files()
     shutil.rmtree(sessions)  # and a link in place of the sessions dir itself
     sessions.symlink_to(tmp_path / "outside")
     a.trial.agent.keep_sessions()

@@ -17,6 +17,7 @@ A run is one of:
 - its bucket folder, `hf://buckets/<ns>/<name>/<swarm>`. A glob in `<swarm>` selects several
   runs (a sweep's attempts are `sweep-<id>-<cell>-rN`), and no `<swarm>` selects every run in the
   bucket. Agents' workdirs are not downloaded;
+- a finished local bundle, such as `.legion/parallel-4-YYYYMMDD-HHMMSS`;
 - a local copy of a run's bucket folder;
 - a Slurm run directory or sweep attempt ([run results](results.md)), with `--bucket
   hf://buckets/<ns>/<name>` to add each run's bucket side;
@@ -53,16 +54,26 @@ files and the board export are then only in the Slurm run directory: export the 
   board.md      the message board as one timeline; board.jsonl, channels.json as exported
 <out>/<job>/latency.json                     the run's derived latency (below)
 <out>/<job>/latency.jsonl                    every agent's latency summary (below), one after
-                                              another, also a spawned agent's without a Trial
+                                              another, including spawned agents and the optional selector
 <out>/index.jsonl                             one row per Trial: job, run, status (the sweep's),
                                               run_id, run_outcome, reasons, axes, selected, agent,
                                               agent_outcome, trial, task, reward, answer,
                                               exception_type, steps, tokens, agent_tokens, trial_tokens,
-                                              latency_s, agent_latency_s (seconds at the rates;
-                                              null without sessions), latency_complete, new_prefill;
-                                              an empty job's row has trial: null
+                                              mode, planned_agents, stop_on_success,
+                                              latency_s, agent_latency_s (seconds at the replay rates),
+                                              latency_complete, worker_latency_complete, agent_latency_complete,
+                                              new_prefill,
+                                              selector_configured, selector_called, selection,
+                                              selector_input_tokens, selector_output_tokens
+                                              An empty job's row has trial: null
 <out>/summary.json                            task-aligned arm summaries (legion-summary/1)
 ```
+
+The index distinguishes complete worker replay from complete run replay. With a configured
+selector, `latency_complete` also requires complete selector call usage.
+`selection` contains the chosen agent and Trial ID when available. Missing or corrupt selector
+evidence leaves worker metrics available. Conventional and controller-side selector prefill
+follow the same incremental rule as worker calls. Token totals use reported input and output counts.
 
 The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
@@ -77,10 +88,13 @@ follows the Claude Opus 5.5 system card. It is time at reference serving speeds,
 it can exceed the run's real duration (a fast endpoint) or fall short of it (a slow one).
 
 `latency.json` holds `latency_s` (the run's), each agent's clock under `agents`, the
-`critical_agent`, the rates, and what the value lacks: `missing_sessions` (agents that kept no
-sessions, and Antigravity agents: their sessions are SQLite files, not replayed yet), `board` (false: the board export is missing, so no message counted) and `skipped`
-(per agent, and `board.jsonl`, the lines or fields that could not be read). With missing
-sessions or no board, `latency_s` is a lower bound. If the computation fails, `latency.json`
+`critical_agent`, the rates, and the replayed `call_output_tokens` by agent. `missing_sessions`
+names agents with absent or skipped session files and Antigravity agents whose SQLite
+sessions cannot be replayed. `incomplete_agents` includes clocks that depend on missing
+evidence. `board` records whether board evidence was supplied, `independent` indicates
+parallel mode, and `skipped` counts unreadable evidence from the agents, selector, and board.
+Missing required evidence makes the corresponding clock a lower bound.
+An explicit `mode: parallel` needs only the independent worker streams. If the computation fails, `latency.json`
 holds `latency_s: null` and the `error`, and the export goes on. Each index row has the run's
 `latency_s` and its agent's clock, `agent_latency_s`.
 
@@ -96,15 +110,35 @@ holds `latency_s: null` and the `error`, and the export goes on. Each index row 
    nor does a `message_board.wait` call (a blocked wait for messages).
 4. **Messages.** A spawned agent starts at its parent's clock at the spawn. An agent moves its
    clock to the sender's clock at the send, if that is later than its own, when it is shown a
-   board message (the board export gives its sender and `created_at`) or gets a `spawn.prompt`
-   (a child's report to its parent, or a parent's prompt to a child).
-5. **Latency.** The run's is the largest clock over its agents.
+   board message or gets a `spawn.prompt` (a child's report to its parent, or a parent's prompt to a
+   child). Replay joins the sender's post result by message ID and falls back to the board's
+   `created_at` for uncaptured posts. New wake prompts record the delivered IDs. Older
+   prompts resolve each of their notice lines against the board.
+5. **Latency.** The run's is the largest clock over its agents. For a parallel run with a
+   selector, the controller adds a `_selector` stream. Its `after` field names the workers
+   whose completed clocks it joins. Its calls add prefill and output time to the largest
+   worker clock. Rule 1 charges the first prompt in full and the growth of the retry prompt.
+   A shorter retry prompt is charged in full. Provider cache counts are recorded for reference.
+   A corrective retry asks for the choice alone and generates at most 128 tokens when thinking
+   is disabled. Both calls contribute to the same replay stream.
+   The controller writes this stream to the run's `latency.jsonl` in the local bundle or
+   bucket. Export combines it with the worker streams and preserves the selected Trial ID.
+   Missing selector usage leaves Select@k latency unscored while worker metrics can still replay.
+   Selector prompts can include ATIF tool calls and bounded tool observations alongside agent
+   messages. The context window sets the candidate text budget when it is known.
+
+A final round joins all participating pre-final clocks when its stop reason is `quiet`,
+`agents_done`, `max_rounds`, `agent_output_tokens`, or `agent_usd`. Deadline and manual
+releases can reach each participant independently. Legacy events without a reason
+replay without a final-round join.
 
 The rates are the report's 15,000 (prefill) and 50 (decode) tokens per second. Each agent's
 summary in `<job>/latency.jsonl` counts tokens, so `legion.latency.derive` re-rates a run.
 Set `--prefill-rate` and `--decode-rate` on export to choose different speeds. The summary
 contains task-weighted accuracy, complete derived latency, output and total tokens, and bootstrap
-intervals. Sweep rows are grouped by `axes.arm`; ungrouped runs use a default arm.
+intervals. Declared modes supply their natural arms. Sweep rows use `axes.arm` for
+additional grouping. See [single-mode results](results.md#single-mode-results) for the
+metrics and a worked command.
 
 What each harness records, and what is approximated:
 
@@ -119,12 +153,11 @@ What each harness records, and what is approximated:
 - Rule 2 uses the measured intervals, so read-only tools that a harness ran one after another
   count in full.
 - Rule 3: a wait the agent writes itself (`sleep`, a polling loop) counts as tool time.
-- Rule 4: a board message counts as shown when its id is in a tool result (msgboard's JSON or a
-  compact `#id sender` line), or when a loop or wake prompt's notices name it. A notice names
-  senders and threads, not messages, so it counts each named sender's newest message in the
-  thread created before the prompt. A `spawn.prompt` arrives as the target's next prompt after
-  the call returned. The sender's clock is read at the send, by wall time, so clock skew
-  between the board and the workers shifts it slightly. A spawn happens when the parent's
+- Rule 4: a board message counts as shown when its ID appears in a tool result or a prompt's
+  delivered message IDs. Legacy notices resolve to the newest message for each named sender
+  in the thread before the prompt. Replay joins to the sender's post tool result when captured.
+  The board timestamp is the fallback and can shift the join under clock skew. A
+  `spawn.prompt` arrives as the target's next prompt after the call returned. A spawn happens when the parent's
   `spawn.spawn` result names the child, or just before the child's first event when that is
   earlier (or no result names it); the parent
   comes from the child's `session_started` event. `legion prompt --children` is the operator's,
@@ -144,17 +177,21 @@ reads the session files line by line itself (a process pool for many agents, at 
 its CPU quota allows and 16): older runs, or sessions that changed after the agent's last burst.
 Both give the same summary. The export writes every agent's summary one after another to
 `<job>/latency.jsonl` (each starts with its header line), scrubbed as it comes. Pass 2 indexes
-the board once, reduces each summary to flat arrays as it comes (no summary is kept in memory),
-and replays them in wall-clock order at the given rates. The summary format, `legion-latency/1`, one JSON
+the board once, builds a graph of agent steps and dependencies, and replays in topological
+order at the given rates. Wall times and agent names break ties. Contradictory edges in a
+cycle fall back to wall-clock order for the affected lane head and mark its clock incomplete.
+The summary format, `legion-latency/1`, one JSON
 object per line, times in epoch seconds and tokens (not seconds); pass 2 refuses another
 format:
 
 | line | fields |
 |---|---|
 | header (first) | `format`, `agent`, `harness`, `parent` (null in the worker's record; the export sets it from legion's event log), `skipped`, `sources` (bytes read of each session file) |
-| `call` | `ts` (the call ended), `new` (new prompt tokens), `out` (output tokens) |
+| selector header | `format`, `agent: _selector`, `after` (workers to join), `model`, `selected` (agent and Trial ID), `sources`, `skipped` |
+| `call` | `ts` (call or selector batch completion), `new` (new prompt tokens), `out` (output tokens). Selector calls also record `prompt_tokens` and `cached_prompt_tokens`. |
 | `tool` | `start`, `ts`: tools ran then (disjoint; waits left out) |
-| `prompt` | `ts`, `notice` (the notice line, if any) |
+| `prompt` | `ts`, optional `message_ids` and `prompt_ids`, `final` (round ID, reason, participants), or legacy `notice` / `notices` |
+| `posted` | `ts`, `ids` (messages returned by the sender's post tool) |
 | `seen` | `ts`, `ids` (board messages in msgboard's serialization), `refs` (`[id, sender]` from compact lines) |
 | `spawned` | `ts`, `child`: a `spawn.spawn` result named it |
 | `sent` | `ts`, `to`: a `spawn.prompt` to that agent returned |

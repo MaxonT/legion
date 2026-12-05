@@ -188,6 +188,9 @@ async def test_duration_loop_rounds_then_final(sim):
     assert set(fin) == {A0, A1} and fin[A0]["text"] == "wrap up"
     assert fin[A0]["loop"]["kind"] == "final" and fin[A0]["loop"]["why"] == "final: max_rounds"
     assert fin[A0]["loop"]["round"] == 2
+    recorded = [data for kind, data in sim.swarm_events() if kind == "final_round"]
+    assert {d["agent"]: d["prompt_id"] for d in recorded} == {a: p["prompt_id"] for a, p in fin.items()}
+    assert all(d["reason"] == "max_rounds" and d["agents"] == [A0, A1] for d in recorded)
     for a in (A0, A1):
         await sim.turn(a, fin[a])
     sim.tick()
@@ -894,12 +897,14 @@ async def test_comms_events_wake_the_loop(sim):
     assert list(got) == [A0] and got[A0]["loop"]["why"] == "wake: message_board.mention"
     # by default a wake is not a round: it carries round 1 again and leaves the count alone
     assert got[A0]["loop"]["round"] == 1 and got[A0]["loop"]["counted"] is False
+    assert got[A0]["loop"]["message_ids"] == [7, 8]
     await sim.turn(A0, got[A0])
     sim.tick(3)
     assert await sim.commands() == []
     wake = [d for k, d in sim.swarm_events() if k == "loop_wake"]
     assert wake == [{"type": "researcher", "agent": A0, "reason": "message_board.mention", "events": 2,
-                     "coalesced": 1, "round": 1, "counted": False, "wakes": 1}]
+                     "coalesced": 1, "round": 1, "counted": False, "wakes": 1,
+                     "message_ids": [7, 8], "prompt_id": got[A0]["prompt_id"]}]
     assert [e["type"] for e in sim.store.read_events(A0, 0)].count("loop_wake") == 1
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert st["rounds_total"] == 2 and st["wakes_total"] == 1
@@ -1180,6 +1185,10 @@ async def test_removing_final_drops_its_queued_prompts(sim):
     st = (await sim.c.get("/swarms/demo/loop")).json()[0]
     assert (st["state"], st["final_sent"]) == ("done", 0)
     assert sim.swarm_events()[-1][1]["dropped"] == 2
+    queued = {d["prompt_id"] for kind, d in sim.swarm_events() if kind == "final_round"}
+    dropped = {d["prompt_id"] for kind, d in sim.swarm_events()
+               if kind == "prompt_deferred" and d["reason"] == "dropped"}
+    assert len(queued) == 2 and queued == dropped
 
 
 async def test_finish_never_resends_a_fetched_final(sim):
@@ -1398,16 +1407,17 @@ async def test_a_loop_hashed_before_the_field_deletions_resumes_quietly(sim):
 async def test_success_heartbeat_stops_once_and_survives_restart(sim, enabled):
     from legion.controller.loop import LoopEngine
 
-    await sim.apply({"prompt": "work", "while": {"max_rounds": 3}})
+    await sim.apply({"prompt": "work", "every": "30s", "while": {"max_rounds": 3}})
     spec = sim.store.get_swarm("demo")["spec"]
     spec.stop_on_success = enabled
     spec.types["researcher"].harbor.config["success_check"] = {
         "service": "puzzle", "command": "check"}
     response = await sim.c.put("/swarms/demo", json=spec.model_dump(mode="json"))
     assert response.status_code == 200
+    await sim.heartbeat()
     sim.tick()
-    await sim.heartbeat(working=(A0, A1))
-    await sim.commands()
+    queued = {row["agent"]: json.loads(row["body"])["prompt_id"] for row in sim.store.prompts_for_worker(W0)}
+    assert queued.keys() == {A0, A1}
     # A transcript claim must never invoke the policy.
     await sim.events(A0, ("task_success", {"success": True}))
     assert sim.store.get_control("demo", "success") is None
@@ -1424,7 +1434,11 @@ async def test_success_heartbeat_stops_once_and_survives_restart(sim, enabled):
     winner = sim.store.get_control("demo", "success")
     assert bool(winner) is enabled
     if not enabled:
+        assert sim.store.pending_counts("demo") == {A0: 1, A1: 1}
         return
+    for agent, prompt_id in queued.items():
+        dropped = [e["data"] for e in sim.store.read_events(agent, 0) if e["type"] == "prompt_deferred"]
+        assert dropped == [{"prompt_id": prompt_id, "reason": "dropped"}]
     assert winner["agent"] == A0
     assert sim.store.swarm_flags("demo")["released"]["reason"] == "task_success"
     commands = await sim.commands()

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import shlex
@@ -488,20 +487,13 @@ def results_(
                 def interval(value, suffix=''):
                     mean, ci = value['mean'], value['ci95']
                     return '—' if mean is None else f"{mean:.3f}{suffix}" + (f" [{ci[0]:.3f}, {ci[1]:.3f}]" if ci else '')
-                from legion import stats  # Paired deltas use only tasks shared with the baseline.
-
+                baseline_pairs = {p['arm']: p for p in data['pairwise'] if p['baseline'] == data['baseline']}
                 rows = []
                 for name, value in data['arms'].items():
                     score, lat = value[score_key], value['latency_s']
-                    paired = [(item['arms'][data['baseline']], item['arms'][name]) for item in data['per_task']
-                              if data['baseline'] in item['arms'] and name in item['arms']]
-                    diffs = [b[score_key] - a[score_key] for a, b in paired
-                             if a.get(score_key) is not None and b.get(score_key) is not None]
-                    ratios = [a['latency_s'] / b['latency_s'] for a, b in paired
-                              if a.get('latency_s') is not None and b.get('latency_s') is not None and b['latency_s'] > 0
-                              and math.isfinite(a['latency_s'] / b['latency_s'])]
-                    delta = stats.paired(diffs)['delta'] if diffs else None
-                    ratio = stats.summary(ratios)['mean'] if ratios else None
+                    pair = baseline_pairs.get(name)
+                    delta = (pair[score_key] or {}).get('delta') if pair else (0.0 if score['tasks'] else None)
+                    ratio = pair['speedup']['mean'] if pair else (1.0 if (lat['mean'] or 0) > 0 else None)
                     output = value['tokens']['output_mean']
                     rows.append([name, interval(score), _num(delta, '{:+.3f}'), interval(lat, 's'), _num(ratio, '{:.2f}'), _num(output, '{:.0f}')])
                 _table(rows, ['Arm', f'{score_key.title()} (95% CI)', 'Δ vs baseline', 'Latency (95% CI)', 'vs baseline (×)', 'Output Tok'])
@@ -509,7 +501,8 @@ def results_(
                     speedup = pair['speedup']['mean']
                     score = pair[score_key]
                     typer.echo(f"{pair['arm']} vs {pair['baseline']}: speedup {_num(speedup, '{:.2f}')}×; paired {score_key} delta {_num(score['delta'] if score else None, '{:+.3f}')}, p={_num(score['p_one_sided'] if score else None, '{:.3g}')}")
-                    typer.echo(f"  paired tasks {pair['paired_tasks']} ({score_key} {score['tasks'] if score else 0}); "
+                    typer.echo(f"  paired tasks {pair['paired_tasks']} ({score_key} {(score or {}).get('tasks', 0)}, "
+                               f"latency {(pair['latency'] or {}).get('tasks', 0)}, speedup {pair['speedup']['tasks']}); "
                                f"unmatched {pair['arm']} {pair['arm_only_tasks']}, "
                                f"{pair['baseline']} {pair['baseline_only_tasks']}")
             return
@@ -717,6 +710,9 @@ def sweep(
     secrets: Annotated[Path | None, typer.Option(help="Mode 600 secrets file for legion init.")] = None,
     plan: Annotated[bool, typer.Option("--plan", help="Print cells and task pins without submitting.")] = False,
     json_output: bool = typer.Option(False, "--json", help="With --plan, print JSON."),
+    match_tokens: Annotated[Path | None, typer.Option(
+        "--match-tokens", help="Match each single-agent cell to its task's output budget in a team export."
+    )] = None,
     abandon: Annotated[list[str] | None, typer.Option(
         "--abandon", help="Cancel an open attempt's Slurm jobs and mark it abandoned so a resume can retry it (repeatable)."
     )] = None,
@@ -745,7 +741,7 @@ def sweep(
         spec_overrides = parse(ctx.meta.get("spec_args", []), Spec)
         profile = profile_path(profile)
         planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets,
-                                         overrides=spec_overrides)
+                                         overrides=spec_overrides, match_tokens=match_tokens)
         if plan:
             cells = [{**cell.describe(), "bucket_id": cell.spec.bucket_id,
                       "inference": {"urls": cell.spec.inference.urls}} for cell in planned.cells]
@@ -859,6 +855,13 @@ def stop(
         typer.echo(_loop_line(lp))
     if "held" in done:
         _show_held(done["held"])
+    if selection := done.get("selection"):
+        if failure := selection.get("error"):
+            typer.echo(f"selection failed: {failure}", err=True)
+        elif picked := selection.get("selected"):
+            typer.echo(f"selector chose {picked['agent']} ({picked['trial']})")
+        else:
+            typer.echo("selector returned no choice")
     down = done.get("down") or {}
     if "kept" in down:
         typer.echo(f"controller kept: {down['kept']}")

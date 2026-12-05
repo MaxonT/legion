@@ -65,6 +65,11 @@ works on its own with the default grouping and recorded rates. To switch metrics
 export's `index.jsonl` alongside the summary. `--vote`, `--select` and selector options require
 `--metric accuracy`, the default.
 
+In reward mode, a complete parallel cohort contributes one score with the mean Trial
+reward, the largest worker clock, and combined worker tokens. The default arm name is
+`Parallel@k`, and an explicit `axes.arm` label overrides it. Serial and team arms keep
+their usual names. Reward metrics use full-cohort latency even for first-success runs.
+
 The default table gives accuracy, paired differences, complete derived latency and speedups, and
 output tokens. `--json` also includes aligned `per_task` data and all pairwise tests. Repeat `--vote K`
 for majority voting over solo runs and `--select K --selector-cache PATH` to replay cached
@@ -74,6 +79,55 @@ of draws in a cache when it differs from four. Use `--selector-seed` and repeata
 `--prefill-rate` or `--decode-rate`. Re-rating requires the exported latency records and, when used, board records.
 Missing latency remains missing. Accuracy uses verifier rewards of at least 1, and task means
 weight each task equally.
+
+### Single-mode results
+
+Declare `mode: parallel`, `mode: serial`, or `mode: team` in a Harbor spec. Export the
+finished runs or sweep roots, then pass their export directories to `legion results`.
+
+```sh
+legion export runs/aops-parallel --bucket "hf://buckets/$BUCKET_ID" --out exports/parallel
+legion export runs/aops-serial --bucket "hf://buckets/$BUCKET_ID" --out exports/serial
+legion export runs/aops-team --bucket "hf://buckets/$BUCKET_ID" --out exports/team
+legion results exports/parallel exports/serial exports/team --baseline S1
+```
+
+| Arm | Accuracy | Derived latency |
+| --- | --- | --- |
+| S1 | Mean verifier accuracy over the independent Trials in the run | Mean worker clock |
+| Vote@k | Majority vote among extracted answers, averaging tied choices | Largest worker clock |
+| Pass@k | At least one of the k Trials passes | Largest worker clock |
+| Select@k | The controller's chosen Trial passes | Largest worker clock plus selector calls |
+| serial | One extended-budget Trial's verifier accuracy | Its worker clock |
+| Team@k | Mean Trial accuracy for the collaborating team | Team critical path with message dependencies |
+
+Parallel exports include these metrics automatically. Vote@k is included when an arm has
+canonical answers. A fully graded task with no answers and no correct Trials scores zero.
+Conflicting grades for the same answer leave vote accuracy unscored. Complete worker
+latency and token usage still count. First-success parallel and team runs score a verified
+win using the earliest winning Trial's derived clock and the recorded usage of searches
+that ran. A winning clock requires its own session and any peer evidence it depends on.
+A fully graded race with no winner uses the largest worker clock.
+Incomplete evidence leaves the affected task metrics unscored. Each task has equal weight
+in the arm summary. A selector response without a parseable choice leaves Select@k accuracy
+unscored. Complete selector usage still contributes to latency and token totals. Both rate
+flags replay the recorded calls, including those from the selector.
+
+Pairwise speedup is the ratio of the baseline's mean latency to the comparison arm's mean
+latency over the same paired latency-complete tasks. The 95% interval resamples task pairs.
+JSON also reports the median of defined per-task ratios. Zero-latency tasks stay in the
+paired count. A zero denominator leaves its ratio undefined.
+
+With `selector: {}`, the first call uses the workers' explicit `inference.max_tokens` when
+set. The fallback is the loop's per-agent output budget or 32,768 tokens, capped at half the
+known context window. Selector requests use the worker turn timeout, with a minimum of 120
+seconds. If the first response needs correction, the selector asks for the choice alone and
+caps the second response at 128 tokens when thinking is disabled.
+The selector reads agent messages, tool names, bounded arguments, and bounded tool observations
+from ATIF trajectories or Pi sessions. It budgets up to two characters per available context
+token, with a 64,000-character starting budget when the window is unknown. If the provider
+rejects a request for exceeding its context length, Legion halves the text budget and retries
+while it can still shorten the prompt.
 
 ## Outcomes
 
@@ -142,6 +196,8 @@ with a note in `attempt.json` and loads as `completed` (scoreable).
     when derived latency metadata is available.
   - `limits`: the spec's limits, `task` (repo, dataset, revision, selector) and
     `planned_agents`.
+  - `mode`, `stop_on_success`, and `selector_configured` describe the evaluation
+    protocol and whether the controller is expected to select a Trial.
   - `agents`, `workers`, `exports` and `tokens` (including removed agents).
 - `AgentResult`: `name`, `workers` (every worker it was placed on), `outcome`, `reward` and
   `trials`, oldest first, and `tokens`.

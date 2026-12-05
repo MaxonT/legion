@@ -18,7 +18,7 @@ from huggingface_hub.utils import httpx as hf_httpx
 from typer.testing import CliRunner
 
 import legion
-from legion import client, evidence, hub_retry, ops, results, rundir, sweep
+from legion import client, evidence, export, hub_retry, ops, results, rundir, sweep
 from legion.cli import app
 from legion.controller.preflight import PreflightReport
 from legion.harbor import sources
@@ -31,6 +31,7 @@ from legion.sweep import Attempt, make_plan
 
 from .conftest import HARBOR, make_spec
 from .harbor import fake_worker
+from .test_export import trial_result
 from .test_rundir import FakeBucket
 
 
@@ -98,7 +99,115 @@ def test_plan_resolves_variants_without_creating_run_directories(matrix, tmp_pat
     assert not root.exists()
 
 
-def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, monkeypatch):
+def _token_summary(path, tasks, arms=('team-run',)):
+    write_json(path, {'format': 'legion-summary/1',
+                      'arms': {arm: {'kind': 'team'} for arm in arms},
+                      'per_task': [{'task': task, 'arms': {arm: {'output_tokens': count} for arm in arms}}
+                                   for task, count in tasks]})
+
+
+@pytest.mark.parametrize("format", ["directory", "summary", "index", "index-directory"])
+def test_match_tokens_uses_task_totals_and_subtracts_final_budget(matrix, tmp_path, format):
+    spec_path = matrix.parent / 'spec.yaml'
+    spec = yaml.safe_load(spec_path.read_text())
+    spec['loop']['while']['agent_output_tokens'] = 555
+    spec['loop']['final'] = {'prompt': 'finish', 'agent_output_tokens': 10}
+    spec_path.write_text(yaml.safe_dump(spec))
+    folder = tmp_path / 'team'
+    folder.mkdir()
+    tasks = [('namespace/task-a', 40.6), ('task-b', 8)]
+    path = folder / ('index.jsonl' if format.startswith('index') else 'summary.json')
+    if format.startswith('index'):
+        # Both rows in each team run carry the same run total. Count it once.
+        path.write_text(''.join(json.dumps({'job': f'run-{task.rsplit("/", 1)[-1]}', 'agent': agent, 'trial': 't1',
+                                           'task': task, 'mode': 'team', 'planned_agents': 2, 'reward': 1,
+                                           'tokens': {'output': count, 'total_input': 50}}) + '\n'
+                                for task, count in tasks for agent in ('a', 'b')))
+    else:
+        _token_summary(path, tasks)
+    source = folder if format.endswith('directory') else path
+    plain = make_plan(matrix)
+    matched = make_plan(matrix, match_tokens=source,
+                        overrides={'loop': {'while': {'agent_output_tokens': 999}}})
+    assert [cell.spec.loop.while_.agent_output_tokens for cell in plain.cells] == [555, 555]
+    assert [cell.spec.loop.while_.agent_output_tokens for cell in matched.cells] == [31, 1]
+    assert [cell.raw['loop']['while']['agent_output_tokens'] for cell in matched.cells] == [31, 1]
+    assert [cell.spec.loop.final.agent_output_tokens for cell in matched.cells] == [10, 10]
+
+
+def test_match_tokens_cli_and_fingerprints_follow_budgets(matrix):
+    folder = matrix.parent / 'export'
+    folder.mkdir()
+    summary = folder / 'summary.json'
+    tasks = [('math/task-a', 32), ('task-b', 48)]
+    _token_summary(summary, tasks)
+    first = make_plan(matrix, match_tokens=folder)
+    response = CliRunner().invoke(app, ['sweep', str(matrix), '--plan', '--match-tokens', str(folder)])
+    assert response.exit_code == 0, response.output
+    assert [r['fingerprint'] for r in json.loads(response.output)] == [c.fingerprint for c in first.cells]
+    _token_summary(summary, list(reversed(tasks)))
+    again = make_plan(matrix, match_tokens=folder)
+    assert first.fingerprint == again.fingerprint
+    assert first.source_hash == again.source_hash
+    assert [c.spec.loop.while_.agent_output_tokens for c in again.cells] == [32, 48]
+    _token_summary(summary, [('task-a', 33), tasks[1]])
+    changed = make_plan(matrix, match_tokens=folder)
+    assert changed.fingerprint != first.fingerprint
+    assert changed.cells[0].fingerprint != first.cells[0].fingerprint
+    assert changed.cells[1].fingerprint == first.cells[1].fingerprint
+
+
+@pytest.mark.parametrize("tasks,arms,reason", [
+    ([('task-a', 10)], ('team-run',), "task 'task-b' is missing"),
+    ([('task-a', 10), ('task-b', None)], ('team-run',), 'positive output_tokens'),
+    ([('task-a', 10), ('task-b', 0)], ('team-run',), 'positive output_tokens'),
+    ([('task-a', 10), ('task-b', 10)], ('team-a', 'team-b'), 'unambiguous team arm'),
+    ([('task-a', 10), ('other/task-a', 10), ('task-b', 20)], ('team-run',), "ambiguous task 'task-a'"),
+])
+def test_match_tokens_rejects_missing_or_ambiguous_evidence(matrix, tmp_path, tasks, arms, reason):
+    summary = tmp_path / 'summary.json'
+    _token_summary(summary, tasks, arms)
+    with pytest.raises(ValueError, match=reason):
+        make_plan(matrix, match_tokens=summary)
+
+
+def test_match_tokens_selects_single_team_arm_and_requires_a_loop(matrix, tmp_path):
+    summary = tmp_path / 'summary.json'
+    _token_summary(summary, [('task-a', 20), ('task-b', 24)])
+    doc = json.loads(summary.read_text())
+    doc['arms']['Team@4'] = {'kind': 'serial'}
+    doc['per_task'][0]['arms']['Team@4'] = {'output_tokens': 8}
+    write_json(summary, doc)
+    matched = make_plan(matrix, match_tokens=summary)
+    assert [c.spec.loop.while_.agent_output_tokens for c in matched.cells] == [20, 24]
+    for overrides in ({'loop': None}, {'loop': {'while': None}}):
+        with pytest.raises(ValueError, match=r'requires loop\.while'):
+            make_plan(matrix, match_tokens=summary, overrides=overrides)
+
+
+def test_match_tokens_renders_task_selectors_and_matches_role_specific_loops(matrix, tmp_path, monkeypatch):
+    spec_path = matrix.parent / "spec.yaml"
+    raw = yaml.safe_load(spec_path.read_text())
+    loop = raw.pop("loop")
+    loop["final"] = {"prompt": "finish", "agent_output_tokens": "${FINAL_BUDGET}"}
+    raw["agents"] = {"roles": {"solo": {"count": 1, "loop": loop}}}
+    spec_path.write_text(yaml.safe_dump(raw))
+    matrix.write_text(matrix.read_text().replace("selector: task-a", "selector: ${MATCH_TASK}"))
+    monkeypatch.setenv("MATCH_TASK", "other/task-a")
+    monkeypatch.setenv("FINAL_BUDGET", "10")
+    summary = tmp_path / "summary.json"
+    _token_summary(summary, [("math/task-a", 20), ("task-b", 24)])
+    with pytest.raises(ValueError, match="task 'other/task-a' is missing"):
+        make_plan(matrix, match_tokens=summary)
+    monkeypatch.setenv("MATCH_TASK", "math/task-a")
+    matched = make_plan(matrix, match_tokens=summary)
+    assert [c.spec.agents.roles["solo"].loop.while_.agent_output_tokens for c in matched.cells] == [10, 14]
+    assert "loop" not in matched.cells[0].raw
+    assert matched.cells[0].raw["agents"]["roles"]["solo"]["loop"]["final"]["agent_output_tokens"] == "${FINAL_BUDGET}"
+
+
+@pytest.mark.parametrize('matched', [False, True])
+def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, monkeypatch, matched):
     calls = []
 
     async def pin_tasks(settings, names):
@@ -115,12 +224,22 @@ def test_pinned_task_resolution_is_reused_across_preparations(matrix, tmp_path, 
     monkeypatch.setenv("HF_TOKEN", "test-only")
     monkeypatch.setattr(rundir, "bucket_store", lambda url, token: FakeBucket())
     monkeypatch.setattr(rundir, "check_providers", lambda spec, env: rundir.Check("providers", True))
-    plan = make_plan(matrix)
+    match_tokens = matrix.parent / "team" if matched else None
+    if match_tokens is not None:
+        match_tokens.mkdir()
+        _token_summary(match_tokens / "summary.json", [("task-a", 100), ("task-b", 200)])
+    plan = make_plan(matrix, match_tokens=match_tokens)
     cache = rundir.InitCache()
     for index in range(2):
         run = tmp_path / f"run-{index}"
         run.mkdir()
         sweep._prepare(plan, plan.cells[0], run, None, None, cache)
+        if match_tokens is not None:
+            spec = yaml.safe_load((run / "experiment/spec.yaml").read_text())
+            assert spec["loop"]["while"]["agent_output_tokens"] == 100
+            assert not (run / "experiment/team").exists()
+            if index == 0:
+                match_tokens.rename(tmp_path / "moved-team")
     assert calls == ["task-a"]
 
 
@@ -315,6 +434,125 @@ def test_resume_adopts_existing_swarm_and_keeps_run_evidence(matrix, tmp_path, m
     assert (r.run_id, r.attempt_id, r.attempt) == (row["run_id"], run.name, 0)
     assert row["run_id"] == f"sweep-test-{plan.cells[0].key}"
     assert [a["attempt_id"] for a in row["attempts"]] == [run.name]
+
+
+@pytest.mark.parametrize("mode,started,winner_reward,peer_error,expected", [
+    ("team", 4, 1, None, 1.0),
+    ("team", 4, 0, None, 0.0),
+    ("team", 1, 1, None, 1.0),
+    ("team", 1, 0, None, None),
+    ("team", 4, 1, "AgentTimeoutError", None),
+    ("team", 4, 1, "CancelledError", 1.0),
+    ("team", 4, 1, "not-started", 1.0),
+    ("team", 4, 0, "CancelledError", None),
+    ("serial", 1, 1, None, 1.0),
+])
+def test_maze_sweep_accounts_for_success_release(tmp_path, monkeypatch, mode, started,
+                                                  winner_reward, peer_error, expected):
+    """The CLI resumes an auto-released cell, waits for grades, and scores the maze outcome."""
+    source = Path(__file__).resolve().parents[1] / "experiments/s3-maze"
+    experiment = shutil.copytree(source, tmp_path / "experiment")
+    matrix = experiment / f"sweep-{mode}.yaml"
+    data = yaml.safe_load(matrix.read_text())
+    data["matrix"]["problem"] = {"maze-t01": {"task": {"selector": "maze-t01"}}}
+    matrix.write_text(yaml.safe_dump(data))
+    monkeypatch.setenv("SERVER_URL", "http://model.example/v1")
+    monkeypatch.setenv("BUCKET_ID", "ns/results")
+    monkeypatch.delenv("N", raising=False)
+    monkeypatch.setattr(ops, "_sleep", lambda _: None)
+    plan, run = _record(tmp_path / "runs", matrix, "running")
+    spec = plan.cells[0].spec
+    assert spec.stop_on_success and spec.success_check.service == "maze"
+    assert spec.loop.while_.max_rounds == 6
+    names = list(spec.agents.roster())
+    (run / "experiment").mkdir()
+    write_json(run / "experiment/spec.yaml", spec.model_dump(mode="json") | {"name": run.name})
+    (run / "hosts").mkdir()
+    (run / "hosts/controller.host").write_text("https://controller.example")
+    base = run / "results" / run.name
+    winner = names[0]
+    task_success = {"agent": winner, "trial_id": f"{run.name}-{winner}-t1", "verification": "pending"}
+    # An early solve may have drained before the first driver poll.
+    drained = started < len(names)
+    accounted = False
+    stopped = False
+    worker_reads = 0
+
+    def keep_results():
+        for index, agent in enumerate(names[:started]):
+            trial = base / agent / "trials" / f"{run.name}-{agent}-t1"
+            if peer_error == "not-started" and index == 1:
+                trial.mkdir(parents=True)
+                write_json(trial / "config.json", {})
+            elif peer_error and index == 1:
+                trial_result(trial, trial.name, reward=None, error=peer_error)
+            else:
+                trial_result(trial, trial.name, reward=winner_reward if index == 0 else 0)
+        record = base / results.WORKERS / "worker-1/incarnation.json"
+        record.parent.mkdir(parents=True)
+        write_json(record, {"worker": "worker-1", "job_id": "555", "exit": "drained", "agents": names})
+
+    if drained:
+        keep_results()
+
+    def http(request):
+        nonlocal drained, worker_reads
+        route = request.url.path
+        if route == "/healthz":
+            return httpx.Response(200, json={"ok": True, "process": 123})
+        if route == f"/swarms/{run.name}":
+            return httpx.Response(200, json={"spec": {"compute": {"kind": "slurm"}}, "status": {
+                "agents_total": len(names), "pending_prompts": 0, "success": task_success,
+                "released": {"reason": "task_success", "unsynced": {}},
+                "types": {"agent": {"loop": {"state": "done"}, "replicas": len(names),
+                                    "health": "ok", "agents_by_state": {"working": len(names)}}},
+            }})
+        if route == "/workers":
+            worker_reads += 1
+            if not drained and worker_reads == 3:
+                keep_results()
+                drained = True
+            return httpx.Response(200, json=[{"id": "worker-1", "crashes": 0, "agents": names,
+                                             "job_id": None if drained else "555"}])
+        if route == "/swarms":
+            return httpx.Response(200, json=[{"swarm": run.name, "released": True}])
+        if route == "/checkpoint":
+            assert drained
+            return httpx.Response(200, json={"files": 1})
+        pytest.fail(f"unexpected call after success release: {request.method} {route}")
+
+    def slurm(*argv):
+        nonlocal stopped, accounted
+        controller = ops._job_name("controller", run)
+        if argv[0] == "squeue":
+            return CompletedProcess(argv, 0, "RUNNING\n" if not stopped and controller in argv[argv.index("-n") + 1].split(",") else "", "")
+        if argv[0] == "scancel":
+            assert controller in argv and drained
+            stopped = True
+            return CompletedProcess(argv, 0, "", "")
+        assert argv[0] == "sacct" and stopped and "worker-1" in argv
+        accounted = True
+        return CompletedProcess(argv, 0, "worker-1|555|COMPLETED|0:0\n", "")
+
+    monkeypatch.setattr(client, "connect", lambda _: httpx.Client(
+        base_url="https://controller.example", transport=httpx.MockTransport(http)))
+    monkeypatch.setattr(ops, "_slurm", slurm)
+    result = CliRunner().invoke(app, ["sweep", str(matrix), "--root", str(tmp_path / "runs")])
+    assert result.exit_code == int(expected is None), result.output
+    assert stopped and accounted
+    attempt = Attempt.model_validate_json((run / "attempt.json").read_text())
+    assert attempt.success == {"agent": winner, "trial_id": task_success["trial_id"]}
+    assert attempt.failure == ("missing_or_failed_trials" if expected is None else None)
+    if expected is not None:
+        arm = "Team@4" if mode == "team" else "serial"
+        out = tmp_path / "export"
+        export.export(export.local_sources(tmp_path / "runs"), out, export.Secrets(shell=False))
+        doc = json.loads((out / "summary.json").read_text())
+        assert doc["arms"][arm]["accuracy"]["mean"] == expected
+        if started < len(names):
+            for path in (tmp_path / "runs", run):
+                raw = evidence.summarize(evidence.load_paths([path]))
+                assert raw["per_task"][0]["arms"][arm]["accuracy"] == expected
 
 
 def _fake_cluster(monkeypatch, root: Path, *, crash: bool, egress: bool = False,

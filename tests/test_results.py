@@ -664,8 +664,23 @@ def test_local_event_directory_symlink_is_not_read(tmp_path):
 
 def test_load_includes_recorded_derived_latency(tmp_path):
     root = local_bundle(tmp_path, [(1, ['a'], 'drained')], workers={'w0': 0})
-    (root / 'latency.json').write_text('{"latency_s": 2.5}')
+    names = {agent.name for agent in results.load(root).agents}
+    meta = root / 'latency.json'
+    meta.write_text('{"latency_s": 2.5, "board": true}')
+    assert results.load(root).latency_s is None
+    (root / 'latency.jsonl').write_text(''.join(
+        json.dumps({'format': 'legion-latency/1', 'agent': name, 'sources': {'s.jsonl': 1}}) + '\n'
+        for name in sorted(names)))
     assert results.load(root).latency_s == 2.5
+    meta.write_text('{"latency_s": 2.5, "board": true, "skipped": {"_selector": 1}, "missing_sessions": ["a"]}')
+    assert results.load(root).latency_s is None
+    meta.write_text('{"latency_s": 2.5, "board": true, "prefill_rate": 1, "decode_rate": 1}')
+    assert results.load(root).latency_s is None
+    meta.write_text('{"latency_s": 2.5, "board": true}')
+    (root / 'run.json').write_text(json.dumps({
+        **json.loads((root / 'run.json').read_text()), 'removed_agents': [{'name': 'removed'}],
+    }))
+    assert results.load(root).latency_s is None
 
 
 def test_compare_export_summaries_and_cli(tmp_path):
@@ -761,6 +776,58 @@ def test_compare_standalone_reward_summary(tmp_path):
     accuracy = runner.invoke(app, [*args, 'accuracy'])
     assert accuracy.exit_code == 1
     assert '--metric accuracy requires the accompanying index.jsonl' in accuracy.output
+
+
+def test_native_parallel_reward_compares_worker_latency_and_paired_counts(tmp_path):
+    rows = []
+    for task, seconds, straggler in [('x', 1, 12), ('y', 9, 1), ('z', 3, None)]:
+        common = {'task': task, 'trial': 't1', 'new_prefill': 0, 'latency_complete': True}
+        rows.append({**common, 'job': f'serial-{task}', 'mode': 'serial', 'agent': 'a',
+                     'reward': .25, 'latency_s': seconds})
+        rows.extend({**common, 'job': f'parallel-{task}', 'mode': 'parallel', 'planned_agents': 2,
+                     'agent': agent, 'reward': reward, 'answer': answer,
+                     'worker_latency_complete': straggler is not None,
+                     'agent_latency_s': None if straggler is None else straggler / divisor,
+                     'latency_s': 40, 'selector_configured': True, 'selector_called': True,
+                     'selection': {'agent': 'a', 'trial': 't1'},
+                     'selector_output_tokens': 3, 'selector_input_tokens': 5,
+                     'tokens': {'output': 20, 'total_input': 10}}
+                    for agent, reward, answer, divisor in [('a', 1, '4', 1), ('b', .25, 'x', 2)])
+    index = tmp_path / 'index.jsonl'
+    index.write_text(''.join(json.dumps(item) + '\n' for item in rows))
+    summary = tmp_path / 'summary.json'
+    write(summary, evidence.summarize(rows))
+    accuracy = comparison.compare([tmp_path], baseline='serial')
+    assert set(accuracy['arms']) == {'serial', 'S1', 'Vote@2', 'Pass@2', 'Select@2'}
+    assert accuracy['arms']['Select@2']['latency_s']['mean'] == 40
+
+    runner = CliRunner()
+    args = ['results', str(summary), '--baseline', 'serial', '--metric', 'reward']
+    result = runner.invoke(app, [*args, '--json'])
+    assert result.exit_code == 0, result.output
+    reward = json.loads(result.output)
+    assert reward['metric'] == 'reward'
+    assert set(reward['arms']) == {'serial', 'Parallel@2'}
+    parallel = reward['arms']['Parallel@2']
+    assert parallel['reward']['mean'] == pytest.approx(.625)
+    assert parallel['latency_s']['mean'] == 6.5
+    assert parallel['tokens'] == {'output_mean': 20, 'total_mean': 30}
+    pair, = reward['pairwise']
+    assert pair['reward']['tasks'] == pair['paired_tasks'] == 3
+    assert pair['latency']['tasks'] == pair['speedup']['tasks'] == 2
+    assert pair['speedup']['mean'] == pytest.approx(10 / 13)
+
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert 'Reward (95% CI)' in result.output
+    assert 'paired tasks 3 (reward 3, latency 2, speedup 2)' in result.output
+    assert 'speedup 0.77×' in result.output
+
+    write(summary, evidence.summarize(evidence.load_paths([index]), metric='reward'))
+    index.unlink()
+    standalone = runner.invoke(app, [*args, '--json'])
+    assert standalone.exit_code == 0, standalone.output
+    assert json.loads(standalone.output) == reward
 
 
 def test_raw_run_reward_cli_and_option_errors(tmp_path):

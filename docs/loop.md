@@ -310,9 +310,9 @@ key never reaches workers (`worker_type_spec`).
 Swarm stream (`GET /swarms/{s}/events`, `legion status <swarm> --events`): `loop_started {type, mode,
 every, restart}`, `loop_tick {type, prompted, rounds}` (only on ticks that sent
 something), `loop_updated {type}`, `loop_stopped {type, reason, rounds_total, dropped}`,
-`final_round {type, agent}`, `final_done {type, sent, done, skipped}`,
+`final_round {type, agent, reason, agents, prompt_id, final_id}`, `final_done {type, sent, done, skipped}`,
 `budget_stop {phase, cost_usd, budget_usd, threshold_usd?}`, `budget_cleared`,
-`loop_wake {type, agent, reason, events, coalesced, round, counted, wakes}` (a wake prompt was
+`loop_wake {type, agent, reason, events, coalesced, round, counted, wakes, prompt_id, message_ids?}` (a wake prompt was
 sent: `reason` the wake sources, `events` the wakes folded into it, `coalesced = events - 1`,
 `wakes` the agent's wake prompts so far; also in the agent's stream),
 `loop_max_turns {type, agent, kind: loop|final, round, calls}` (a turn ended at
@@ -322,13 +322,16 @@ sent: `reason` the wake sources, `events` the wakes folded into it, `coalesced =
 Agent stream (from the worker): `loop_prompt {kind: loop|final, round, why}`
 right before the turn it starts, `loop_stopped {reason, round, active}` when a worker-side loop
 ends, and `turn_ended` carries `tool_calls` (tool calls in the turn). A wake
-prompt outside the round count has `counted: false` in its `loop_prompt`. The controller also writes `final_round` into the agent's stream.
+prompt outside the round count has `counted: false` in its `loop_prompt`. Prompts that carry board
+messages also record their IDs. Final prompts carry their round ID and participant list. The
+controller also writes `final_round` into the agent's stream.
 
 ### Commands and API
 
 - `PromptCommand.loop: LoopMeta` (optional, omitted from the wire when unset): `text` is a
-  template; `LoopMeta {kind, type, round, started_at, wall_s, cap_usd, why, counted, wake, final_id}` is what
-  the worker renders it with. `round: null` lets the worker number it; `final_id` identifies a final round across retries.
+  template. The worker renders it using `LoopMeta {kind, type, round, started_at, wall_s, cap_usd, why, counted, wake, final_id, final_agents, message_ids}`.
+  `round: null` lets the worker number it. `final_id` identifies a final round across retries,
+  `final_agents` records its participants, and `message_ids` records the board messages delivered with the prompt.
 - `LoopStartCommand {agent, text, start_text, meta, max_rounds, deadline, run, refresh}` and
   `LoopStopCommand {agent, reason}`: worker-side `turn_end`. `start_text` (`loop.start_prompt`)
   is sent instead of `text` while the worker's round count for the run is 0. Workers never

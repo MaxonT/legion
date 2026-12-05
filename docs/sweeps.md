@@ -89,6 +89,38 @@ Each Trial's score is its Harbor verifier's reward; aggregate rewards across cel
 `legion.results`, not a per-experiment scorer ([grading](tasks.md#grade-in-the-verifier)).
 `legion results --vote` gives maj@k per cell or across seed cells ([majority vote](results.md#majority-vote)).
 
+## Single-mode sweeps
+
+Give each sweep its own base spec and output root. A matrix axis can point to a YAML
+mapping of choices relative to the sweep file. The
+[AoPS sweeps](../experiments/aops-math/README.md) share `numeric-tasks.yaml` on the problem
+axis and use `parallel.yaml`, `serial.yaml` and `team.yaml` as their respective specs.
+
+A parallel spec can set `selector: {}` to use the workers' model and inference settings
+for a controller-side selection after the Trials have finished and synced. The run
+stores its choice and call usage before the sweep tears down the controller. Export
+with the bucket and compare the resulting summaries using
+[`legion results`](results.md#single-mode-results).
+
+A sweep can use `stop_on_success: true` with a trusted `success_check`. The driver's
+completion check recognizes the controller's success release, then waits for workers to
+drain and Harbor to grade. A sweep with a full cohort uses the verifier results even if
+they disagree with the sidecar. A short cohort or cancelled losing Trials require a verified
+pass from the recorded winning Trial. Other Trial errors still fail the attempt.
+
+### Match serial budgets to team usage
+
+Run the parallel and team sweeps concurrently and export the completed team sweep. Then
+pass the team export to the serial sweep. For the full commands, see the
+[AoPS sweep example](../experiments/aops-math/README.md#per-task-token-matching).
+
+`--match-tokens PATH` accepts an export directory, `summary.json`, or `index.jsonl`.
+The export needs one identifiable team arm and a positive output-token total for each
+single-agent cell's task. Task names can include a dataset prefix when their final
+components are unique. Legion rounds the team total, subtracts the cell's configured final
+output allowance, and assigns at least one token to the main loop. These budgets are
+included in the plan fingerprints. Use the same matched budgets when resuming.
+
 ## Trajectory selection
 
 Add an optional selector to the sweep YAML to select from completed single-agent cells while

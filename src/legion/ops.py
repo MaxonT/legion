@@ -708,13 +708,31 @@ def stop(api: Client, swarm: str, *, types: list[str] | None = None,
                           or [n for n, ts in spec["types"].items() if ts.get("loop")]]}
     if release and (types or agents):
         raise SpecError(["--release frees the whole swarm: no --type or --agent"])
+    local = local_run(api.env) if release else None
     done = {"held": api.stop(swarm, types=types, agents=agents, interrupt=interrupt,
                              reason=reason, release=release)}
     if release:
-        done["unsynced"] = release_wait(api, swarm, progress=progress)
-        done["success"] = api.swarm(swarm)["status"].get("success")
         try:
-            done["down"] = down(api, swarm)
+            done["unsynced"] = release_wait(api, swarm, progress=progress)
+            released = api.swarm(swarm)
+        except ClientError as exc:
+            # A detached local controller may finish selection and exit between release polls.
+            if (exc.status is None and local and local["swarm"] == swarm
+                    and (Path(local["run_dir"]) / "run.json").is_file()):
+                return {**done, "ended": local}
+            raise
+        done["success"] = released["status"].get("success")
+        try:
+            if (released["spec"].get("selector") is not None and released["spec"]["compute"]["kind"] != "local"
+                    and not done["unsynced"] and released["status"]["types"]
+                    and all((t.get("loop") or {}).get("state") == "done"
+                            for t in released["status"]["types"].values())):
+                try:
+                    worker = next(iter((released["spec"].get("types") or {}).values()), {})
+                    done["selection"] = api.finalize_selection(swarm, turn_timeout=worker.get("turn_timeout"))
+                except ClientError as exc:
+                    done["selection"] = {"error": exc.detail or str(exc)}
+            done["down"] = down(api, swarm, released["spec"])
         except SpecError as e:
             raise SpecError(e.lines, done) from None
     return done
@@ -830,6 +848,7 @@ def environment(api: Client, env_files=()) -> dict[str, str]:
 def _secret_names(spec: SwarmSpec) -> list[str]:
     """The secrets the spec names: provider keys, the board invite, the world token, types'."""
     names = [*(p.key_env for p in spec.inference_blocks().values()),
+             spec.selector.inference.key_env if spec.selector and spec.selector.inference else None,
              spec.comms.invite_env if spec.comms else None,
              spec.world.token_env if spec.world else None,
              *(s for ts in spec.types.values() for s in ts.secrets)]

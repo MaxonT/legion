@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -232,7 +232,9 @@ def secret_names(data: Any) -> list[tuple[Any, str]]:
     named.append(((data.get("comms") or {}).get("invite_env"), "comms.invite_env"))
     # the inference keys (a swarm's or a Harbor run's block, a type's or a role's own), and a
     # Harbor spec's resources' tokens
-    blocks = [("inference", data.get("inference"))] + [
+    selector = data.get("selector")
+    blocks = [("inference", data.get("inference")),
+              ("selector.inference", selector.get("inference") if isinstance(selector, dict) else None)] + [
         (f"{where}.{n}.inference", x.get("inference"))
         for where, xs in (("types", data.get("types")),
                           ("agents.roles", (data.get("agents") or {}).get("roles")))
@@ -391,17 +393,21 @@ def shipped_folders(spec_file: Path) -> list[Path]:
     return [Path(str(data[f"{k}_dir"])) for k in ("tools", "resources") if data.get(f"{k}_dir")]
 
 
-def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | None = None,
+def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | tuple[Path, ...] | None = None,
                          symlinks: bool = False) -> None:
     """Copy inputs, checking excluded file identities even below linked directories."""
-    excluded = exclude.stat() if exclude is not None else None
+    paths = (exclude,) if isinstance(exclude, Path) else exclude or ()
+    excluded = []
+    for path in paths:
+        with suppress(FileNotFoundError):
+            excluded.append(path.stat())
 
     def ignore(directory: str, names: list[str]) -> set[str]:
         ignored = {"__pycache__"}
-        if excluded is not None:
+        if excluded:
             for name in names:
                 path = Path(directory) / name
-                if path.exists() and os.path.samestat(path.stat(), excluded):
+                if path.exists() and any(os.path.samestat(path.stat(), item) for item in excluded):
                     ignored.add(name)
         return ignored
 
@@ -409,7 +415,7 @@ def copy_experiment_tree(src: Path, dst: Path, *, exclude: Path | None = None,
 
 
 def copy_experiment(src: Path | None, dst: Path, rep: InitReport,
-                    need: str | None = "spec.yaml", *, exclude: Path | None = None) -> None:
+                    need: str | None = "spec.yaml", *, exclude: Path | tuple[Path, ...] | None = None) -> None:
     """Copy the experiment folder (links followed; any folder holding `need`) into an absent or
     empty `dst`; else report how the copy differs from `src`, and change nothing."""
     if dst.is_dir() and any(dst.iterdir()):
@@ -1284,12 +1290,20 @@ def init(run_dir: str | Path, experiment: str | Path | None = None, *,
     def key(ts) -> str | None:
         return (ts.inference or spec.inference).key_env
 
-    more = {s for ts in spec.types.values() for s in [*ts.secrets, key(ts)] if s} - set(read)
+    selection_inference = spec.selector.inference if spec.selector else None
+    selector_key = selection_inference.key_env if selection_inference else None
+    more = {s for ts in spec.types.values() for s in [*ts.secrets, key(ts)] if s}
+    if selector_key:
+        more.add(selector_key)
+    more.difference_update(read)
     if more:  # each under what names it in the compiled spec: its run.env comment says so
         compiled = {n: {"secrets": [s for s in ts.secrets if s in more],
                         "inference": {"api_key_env": key(ts)} if key(ts) in more else None}
                     for n, ts in spec.types.items()}
-        write_run_env(d / RUN_ENV, {"types": compiled}, str(experiment or exp),
+        compiled_secrets = {"types": compiled}
+        if selector_key in more:
+            compiled_secrets["selector"] = {"inference": {"api_key_env": selector_key}}
+        write_run_env(d / RUN_ENV, compiled_secrets, str(experiment or exp),
                       {k: v for k, v in fill.items() if k in more}, rep, note_unused=False)
         values = {**cluster, **jobs_secrets, **read_env_file(d / RUN_ENV)}  # for the checks below
     _note_unused(fill, [*read, *more], rep)
