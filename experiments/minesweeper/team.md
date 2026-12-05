@@ -1,0 +1,1 @@
+You share one board with your teammates. Before you reveal, read the board and the message board, and post which cells (or which part of the board) you are taking; take cells no teammate has claimed, and post the cells you have proven safe or mined.

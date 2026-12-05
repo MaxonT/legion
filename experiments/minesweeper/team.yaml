@@ -1,0 +1,107 @@
+# Minesweeper: N agents clear one shared board, on HF Jobs, each agent a Trial of a `-world` task
+# of the minesweeper dataset in its own E2B sandbox. The board is a game service in one trusted
+# job you start first, in the run's network group (the dataset's world/serve.sh, under legion's
+# launcher); agents play it with the task's `ms` command, which reaches it through the worker's
+# gateway (`world.env`): the gateway adds each agent's own credential, and the minefield never
+# enters a sandbox. Reward 1 when the game is won (each Trial's verifier checks the service's
+# signed receipt); the service's own export is the result of record. Needs, cost, launch:
+# README.md. `legion init` writes every ${VAR} below into run.env.
+name: ${RUN_NAME}                                     # the world job's RUN_NAME and network group too
+bucket_id: ${BUCKET_ID}                               # <namespace>/<name>: the world job writes its export there
+compute: hf-jobs
+harness: pi
+naming: consecutive-id                                # agent-00K has the world's seat K-1
+model: Qwen/Qwen3.8-27B
+# [input, output, cached] USD per 1M tokens (router deepinfra, as listed 2026-10): re-read the
+# router's /v1/models before a run, Harbor reports no cost for router models
+pricing: [0.20, 2.50, 0.20]
+inference:
+  hf_router:
+    provider: deepinfra
+  api_key_env: HF_INFERENCE_TOKEN                     # inference only: never the workers' HF_TOKEN
+task:
+  repo: https://huggingface.co/datasets/${MS_DATASET}             # HuggingFaceSwarms/minesweeper
+  selector: ${MS_TASK:-ms-9x9m10-s00-world}                       # a -world task; the world job serves the same one
+  revision: '${MS_TASK_REVISION}'                                 # the dataset commit, for the world job too
+  secrets: [MS_RECEIPT_KEY]                           # the verifier's: checks the service's signed receipt
+agents:
+  count: ${N:-4}
+team_file: team.md
+resources:
+  gateway: {}                                         # sandboxes hold only a gateway token, never a key
+  message_board:
+    space_id: ${BOARD_SPACE}                          # a fresh bare name per run, in HF_TOKEN's account
+    private: true
+    transport: gateway                                # the gateway adds the Space's gate token
+    channels: [general]
+    wake: [mention, thread]
+    rules:
+      max_len: 1000
+      min_post_gap: 5s
+      max_posts: 60
+      max_channels: 1
+  world:
+    transport: gateway
+    env:                                              # the world job's launcher reads it from this file too
+      name: minesweeper
+      description: One Minesweeper board shared by the whole team; agents play it with the `ms` command.
+      upstream: 'http://$${HF_NETWORK_GROUP_PREFIX}minesweeper:8000'   # the world job, in the group
+      secret_env: MS_ENV_SECRET                       # seeds every seat's credential; a new one per run
+      credential_env: 'MS_TOKEN_{seat}'               # the service reads seat i's credential from MS_TOKEN_i
+      headers:
+        Authorization: Bearer {credential}
+      tools:                                          # what `ms` calls: POST <WORLD_URL>/tools/<name>
+        board:
+          method: POST
+          path: /v1/tools/board
+          read_only: true
+          description: The board as the team sees it now, and whether the game is over.
+          parameters: {type: object, properties: {}, additionalProperties: false}
+        status:
+          method: POST
+          path: /v1/tools/status
+          read_only: true
+          description: Whether the game is won, lost or still on, and how many safe cells are left.
+          parameters: {type: object, properties: {}, additionalProperties: false}
+        reveal:
+          method: POST
+          path: /v1/tools/reveal
+          description: Reveal cell (x = column, y = row, both from 0).
+          parameters: &cell
+            type: object
+            properties:
+              x: {type: integer}
+              y: {type: integer}
+            required: [x, y]
+            additionalProperties: false
+        flag:
+          method: POST
+          path: /v1/tools/flag
+          description: Flag a hidden cell as a suspected mine (shared, never checked).
+          parameters: *cell
+        unflag:
+          method: POST
+          path: /v1/tools/unflag
+          description: Remove a flag.
+          parameters: *cell
+tools:                                                # agents play with `ms` in their shell, not world.* tools
+  - message_board.*
+environment:
+  backend: e2b                                        # billed to E2B_API_KEY's account
+workers:
+  agents_per_worker: ${N:-4}                          # one worker for the team
+  flavor: cpu-basic
+  turn_timeout: 20m
+loop:
+  prompt: >-
+    Keep playing until `ms board` says the game is over. If it already says so, reply with one
+    line and stop.
+  every: turn_end
+  while:
+    until: 45m
+    max_rounds: 6
+limits:
+  run_timeout_seconds: 3600
+  agent_max_turns: 150                                # model calls per prompt
+  budget_usd: 15                                      # the whole run (README.md, "Cost")
+  trial_hours: 1

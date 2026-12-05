@@ -1,0 +1,87 @@
+# Minesweeper, one agent: the same `-world` task, game service and grading as team.yaml (README.md),
+# with one agent and no message board, so solo and team runs differ only in the team. The board
+# still lives in the world job, so the minefield never enters the sandbox.
+name: ${RUN_NAME}
+bucket_id: ${BUCKET_ID}
+compute: hf-jobs
+harness: pi
+naming: consecutive-id                                # agent-001 has the world's seat 0
+model: Qwen/Qwen3.8-27B
+pricing: [0.20, 2.50, 0.20]                           # as team.yaml
+inference:
+  hf_router:
+    provider: deepinfra
+  api_key_env: HF_INFERENCE_TOKEN
+task:
+  repo: https://huggingface.co/datasets/${MS_DATASET}
+  selector: ${MS_TASK:-ms-9x9m10-s00-world}
+  revision: '${MS_TASK_REVISION}'
+  secrets: [MS_RECEIPT_KEY]
+agents:
+  count: 1
+resources:
+  gateway: {}
+  world:
+    transport: gateway
+    env:
+      name: minesweeper
+      description: One Minesweeper board; play it with the `ms` command.
+      upstream: 'http://$${HF_NETWORK_GROUP_PREFIX}minesweeper:8000'
+      secret_env: MS_ENV_SECRET
+      credential_env: 'MS_TOKEN_{seat}'
+      headers:
+        Authorization: Bearer {credential}
+      tools:
+        board:
+          method: POST
+          path: /v1/tools/board
+          read_only: true
+          description: The board as it is now, and whether the game is over.
+          parameters: {type: object, properties: {}, additionalProperties: false}
+        status:
+          method: POST
+          path: /v1/tools/status
+          read_only: true
+          description: Whether the game is won, lost or still on, and how many safe cells are left.
+          parameters: {type: object, properties: {}, additionalProperties: false}
+        reveal:
+          method: POST
+          path: /v1/tools/reveal
+          description: Reveal cell (x = column, y = row, both from 0).
+          parameters: &cell
+            type: object
+            properties:
+              x: {type: integer}
+              y: {type: integer}
+            required: [x, y]
+            additionalProperties: false
+        flag:
+          method: POST
+          path: /v1/tools/flag
+          description: Flag a hidden cell as a suspected mine.
+          parameters: *cell
+        unflag:
+          method: POST
+          path: /v1/tools/unflag
+          description: Remove a flag.
+          parameters: *cell
+tools: []                                             # `ms` in the shell; no board
+environment:
+  backend: e2b
+workers:
+  agents_per_worker: 1
+  flavor: cpu-basic
+  turn_timeout: 20m
+loop:
+  prompt: >-
+    Keep playing until `ms board` says the game is over. If it already says so, reply with one
+    line and stop.
+  every: turn_end
+  while:
+    until: 45m
+    max_rounds: 6
+limits:
+  run_timeout_seconds: 3600
+  agent_max_turns: 150
+  budget_usd: 8
+  trial_hours: 1
