@@ -180,13 +180,14 @@ Add this block to a working experiment spec:
 
 ```yaml
 task:
-  repo: https://huggingface.co/datasets/your-org/your-tasks
+  repo: your-org/your-tasks
   revision: <published-commit-sha>
   selector: my-task
 ```
 
-Without `dataset`, Harbor discovers tasks in the repository. For a Harbor registry,
-set `dataset: name@version`; registry entries may point to their own task commits.
+`task.repo` requires a Hugging Face dataset ID (`owner/repo`) that satisfies the Hub
+repository naming rules. Without `dataset`, Harbor discovers tasks in the
+repository. For a Harbor registry, set `dataset: name@version`; registry entries may point to their own task commits.
 `selector` matches task names, by exact name or glob, and must select exactly one
 task: every agent runs it. Pin `revision` to a commit to make the selection reproducible.
 
@@ -202,7 +203,7 @@ naming: consecutive-id
 agents:
   count: 2
 task:
-  repo: https://huggingface.co/datasets/your-org/your-tasks
+  repo: your-org/your-tasks
   revision: <published-commit-sha>
   selector: [task-a, task-b]  # agent-001 runs task-a, agent-002 task-b
 ```
@@ -220,8 +221,7 @@ For a private dataset, the process resolving the task needs Git credentials with
 access, and both it (`legion launch` reads the task's `task.toml`) and the worker downloading
 the task need `HF_TOKEN` (or a saved `hf auth login`).
 Configure your existing HF login for Git, for example with
-`hf auth login --add-to-git-credential`. Do not put tokens in the URL or commit them in
-the spec.
+`hf auth login --add-to-git-credential`. Do not embed tokens in `task.repo` or commit them in the spec.
 
 ## Pass values to a task (`workers.env`)
 
@@ -262,7 +262,7 @@ Name a verifier-only secret, such as a judge's `JUDGE_API_KEY`, in `task.secrets
 
 ```yaml
 task:
-  repo: https://huggingface.co/datasets/your-org/your-tasks
+  repo: your-org/your-tasks
   revision: <published-commit-sha>
   selector: my-task
   secrets: [JUDGE_API_KEY]  # read by the task's [verifier.env]

@@ -6,9 +6,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from huggingface_hub import get_token
+from huggingface_hub.errors import HFValidationError
+from huggingface_hub.utils import validate_repo_id
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -115,15 +116,13 @@ class TaskSettings(Settings):
     @field_validator("repo")
     @classmethod
     def hub_repository(cls, value):
-        url = urlsplit(value)
-        if (
-            url.scheme != "https"
-            or url.netloc != "huggingface.co"
-            or not re.fullmatch(r"/datasets/[\w.-]+/[\w.-]+", url.path)
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError("task.repo must be an HF dataset repository URL")
+        """Store a namespaced Hub dataset ID; Harbor URLs are built when resolving tasks."""
+        try:
+            if value.count("/") != 1:
+                raise HFValidationError("A namespace is required")
+            validate_repo_id(value)
+        except HFValidationError:
+            raise ValueError("task.repo must be a Hugging Face dataset ID (<owner>/<repo>)") from None
         return value
 
     @field_validator("dataset")

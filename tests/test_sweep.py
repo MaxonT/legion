@@ -44,7 +44,7 @@ name: one-run
 compute: slurm
 bucket_id: example/sweep
 task:
-  repo: https://huggingface.co/datasets/example/tasks
+  repo: example/tasks
   selector: original
   revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 model: test-model
@@ -97,6 +97,19 @@ def test_plan_resolves_variants_without_creating_run_directories(matrix, tmp_pat
     assert [c["selector"] for c in cells] == ["task-a", "task-b"]
     assert all(c["agents"] == 1 and c["revision"] == "a" * 40 for c in cells)
     assert not root.exists()
+
+
+def test_repo_id_in_spec_and_sweep_fingerprint(matrix):
+    original = make_plan(matrix)
+    assert all(cell.spec.task.repo == "example/tasks" for cell in original.cells)
+    assert original.fingerprint == make_plan(matrix).fingerprint
+    spec_path = matrix.parent / "spec.yaml"
+    spec_path.write_text(spec_path.read_text().replace("example/tasks", "example/other-tasks"))
+    edited = make_plan(matrix)
+    assert all(cell.spec.task.repo == "example/other-tasks" for cell in edited.cells)
+    assert edited.fingerprint != original.fingerprint
+    assert all(a.fingerprint != b.fingerprint
+               for a, b in zip(edited.cells, original.cells, strict=True))
 
 
 def _token_summary(path, tasks, arms=('team-run',)):

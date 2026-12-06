@@ -49,6 +49,11 @@ verified. Check the attempt's Slurm state and logs before resuming, or use
 `legion sweep SWEEP_YAML --root DIR --abandon ATTEMPT_ID` to cancel an open
 attempt's Slurm jobs and mark it `abandoned` so a resume can retry it.
 
+Resume fingerprints include the experiment folder contents, the parsed sweep
+configuration, and the bytes of `--profile` when supplied. Editing a spec or sweep
+file in the experiment folder, or the profile file, changes the fingerprint and
+prevents resume.
+
 Sweep controllers run with `CTL_NO_REQUEUE=1` (`sbatch --no-requeue`) so Slurm
 does not requeue a reclaimed controller as a zombie; set `CTL_PARTITION` in
 `cluster.env` to place controllers on a non-Spot partition. If a running or
