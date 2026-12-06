@@ -23,6 +23,9 @@ inference:
   hf_router:
     provider: deepinfra
   api_key_env: HF_INFERENCE_TOKEN                     # inference only: never the workers' HF_TOKEN
+  # off/on reach the model only on vLLM chat (the -vllm specs); on the router Pi sends
+  # no effort, so a model thinks by its default (Qwen3.8-27B and Qwen3.5-9B: on)
+  reasoning_effort: ${REASONING_EFFORT:-}
 task:
   repo: https://huggingface.co/datasets/${MS_DATASET:-HuggingFaceSwarms/minesweeper}  # private
   selector: ${MS_TASK:-ms-9x9m10-s00-world}                       # a -world task; the world job serves the same one

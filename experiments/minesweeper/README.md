@@ -126,6 +126,31 @@ hf repos delete <your-username>/$BOARD_SPACE --repo-type space --yes   # team: t
 
 Another game needs a new world job (new `MS_ENV_SECRET` and `MS_RECEIPT_KEY`) and a new run.
 
+**9B arms (base Qwen3.5-9B and the SwarmMath SFT), thinking off**
+
+`team-vllm.yaml` and `solo-vllm.yaml` are `team.yaml` and `solo.yaml` on our own vLLM job,
+because the router cannot turn Qwen3.5's thinking off. legion sends `enable_thinking: false`
+only on vLLM chat (`api_format: vllm_chat_completions`), and Qwen3.5 has no `/no_think`.
+`serve/serve-9b.sh` serves both models on one GPU job, sequentially started, with Qwen's
+non-thinking sampling as the servers' defaults (temperature 0.7, top-p 0.8, top-k 20,
+presence penalty 1.5; legion sends none). `serve/auth_shim.py` stands in front: the jobs proxy
+drops `Authorization` (so vLLM's `--api-key` cannot work) and HF tokens cannot be made by API,
+so the port is public and the gate wants a fresh random secret in the path:
+`VLLM_URL=https://<job id>--8000.hf.jobs/<secret>/base/v1` (or `/sft/v1`, with
+`MODEL=HuggingFaceSwarms/Qwen3.5-9B-SwarmMath-SFT-v01.08`). That URL is a secret: keep it in
+the run's env only, and start every server with a new one.
+
+```sh
+S=$(openssl rand -hex 24)                     # new per server start; never print or commit it
+SHIM_SECRET=$S hf jobs run --detach --name ms-9b-vllm --flavor a100-large --timeout 10h \
+  --expose-public 8000 --secrets SHIM_SECRET \
+  -v hf://buckets/HuggingFaceSwarms/swarm-sft-checkpoints/Qwen3.5-9B-SwarmMath/sft/v01.08/step-285:/model:ro \
+  -v experiments/minesweeper/serve:/serve:ro \
+  vllm/vllm-openai:v0.33.0 bash /serve/serve-9b.sh
+# its log says `serve-9b: ready`; then per run: VLLM_URL=https://<job id>--8000.hf.jobs/$S/base/v1
+hf jobs cancel <job id>                       # as soon as the runs end: it bills by the minute
+```
+
 **Slurm and podman**
 
 The same task and specs run on Slurm workers with `environment.backend: podman` (the gateway then
