@@ -59,6 +59,10 @@ the task's own sidecar for plain `harbor run` on docker or podman.
   `${VAR}` of the spec into `run.env`. For another team size set `N` in both the launch and the
   world job (`-e N=...`): the world job's launcher reads the roster from the spec.
 
+**Smoke** (2026-12-06, `ms-9x9m10-s00-world`, Qwen3.8-27B): the team of 4 won in 249 s of play for
+$0.25 (18-34k output tokens per agent, 4 collisions), the solo in 691 s for $0.15 (54k); about 13
+and 17 minutes from launch to release.
+
 **Cost** (one 9 x 9 game, Qwen3.8-27B on deepinfra at $0.15 / $1.875 per 1M input / output):
 the output caps bound router tokens at about $0.50 of output per run (4 x 64k = 262k tokens) plus
 the input, which re-reads the growing context each call; `limits.budget_usd` (8 solo, 15 team)
@@ -79,6 +83,9 @@ export MS_ENV_SECRET=$(openssl rand -hex 24) MS_RECEIPT_KEY=$(openssl rand -hex 
 mkdir -p runs && rm -rf runs/ms-source && cp -R experiments/minesweeper runs/ms-source
 mv runs/ms-source/team.yaml runs/ms-source/spec.yaml && rm runs/ms-source/solo.yaml
 export E2B_API_KEY HF_INFERENCE_TOKEN    # the launch passes them to the controller as secrets
+# the dataset is private: init and launch read it with git, so let git use HF_TOKEN (this shell only, nothing stored)
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://huggingface.co.helper
+export GIT_CONFIG_VALUE_0='!f() { test "$1" = get && echo username=hf && echo "password=$HF_TOKEN"; }; f'
 uv run legion init $PWD/runs/$RUN_NAME --from runs/ms-source --name $RUN_NAME
 # 2. the world job, in the run's network group as `minesweeper` (the spec's upstream); nothing public
 hf jobs run --detach --name $RUN_NAME-world --flavor cpu-basic --timeout 3h \
@@ -114,6 +121,7 @@ start the world job first.
 ```sh
 LEGION_NETWORK_GROUP=$RUN_NAME uv run legion --run "$PWD/runs/$RUN_NAME" stop $RUN_NAME --interrupt --release
 hf jobs cancel <world job id>   # if it has not ended itself after the drain
+hf repos delete <your-username>/$BOARD_SPACE --repo-type space --yes   # team: the board Space
 ```
 
 Another game needs a new world job (new `MS_ENV_SECRET` and `MS_RECEIPT_KEY`) and a new run.
