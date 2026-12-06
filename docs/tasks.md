@@ -60,6 +60,99 @@ paths from the publishing machine. Build and verify it with Harbor before
 publishing, including a known successful submission and an incorrect submission.
 Commit the task to the dataset and record the full commit SHA.
 
+## Publish prebuilt task images
+
+[OpenEnv's `harbor build-images`](https://github.com/openenv/OpenEnv/pull/1805) can
+publish task environments to the [Hub container registry](https://huggingface.co/docs/hub/containers).
+Use an OpenEnv checkout containing that change, a Hub token with write access to the
+container repository and dataset, and a local checkout of the Harbor dataset. For example:
+
+```sh
+uv tool install 'git+https://github.com/openenv/OpenEnv.git@1d2d4552'
+hf auth login --add-to-git-credential
+cd /path/to/dataset-checkout
+openenv harbor build-images . --registry cr.hf.co/your-org/your-images --task my-task --plan
+openenv harbor build-images . --registry cr.hf.co/your-org/your-images --task my-task --public --builder docker --in-place
+openenv harbor build-images . --task my-task --verify-only --require-digest-pin
+git diff -- tasks/my-task/task.toml
+git add tasks/my-task/task.toml
+git commit -m 'Pin prebuilt task image'
+git push
+git rev-parse HEAD
+```
+
+Replace the paths, task and lowercase registry namespace and repository with your own.
+`hf auth login` saves a token; `HF_TOKEN` can supply it instead. OpenEnv uses that token
+for `cr.hf.co` authentication and can create the container repository. `--public` applies
+when creating a repository; check the visibility of an existing one. Container publishing
+must be enabled for the namespace. OpenEnv requires a lowercase `--registry` reference.
+If auto-creation returns HTTP 403 for a mixed-case organization, pre-create the container
+repository using its canonical organization casing with
+`POST https://huggingface.co/api/containers/<Org>/<repo>`, then use the lowercase registry
+reference with OpenEnv. For a Docker Buildx
+build, install Docker with a running daemon and Buildx. Alternatively, `--builder kaniko
+--namespace your-org` runs builds that need `RUN` on HF Jobs and incurs job costs. It
+uses a private Hub bucket (`your-org/openenv-kaniko-builds` by default) for temporary
+build-context tarballs; the bucket remains after the tarballs are deleted. OpenEnv can
+append simple `COPY`/`WORKDIR`/`ENV` layers without
+either builder. `--plan` audits and classifies without pushing; `--in-place` is what
+writes the resolved digest into the dataset checkout. Without it, use `--output-dir`
+and copy the resulting tasks into the dataset. The public preflight checks linux/amd64
+pullability; inspect its failures before publishing the dataset.
+
+OpenEnv writes `[environment].docker_image = "cr.hf.co/your-org/your-images@sha256:…"`
+and keeps task tags and digest retention tags in the container repository. Keep the
+retention tags: deleting them can make a digest unavailable after registry garbage
+collection. Pin the resulting dataset commit in `task.revision` as in
+[Select it in Legion](#select-it-in-legion), and
+run a working Legion spec selecting `my-task`. Harbor 0.25.0 uses the prebuilt image
+on Docker and Podman when `force_build` is false, including when the Dockerfile remains.
+An `environment/docker-compose.yaml` can override the main image or add services with
+their own images or builds; inspect the effective Compose configuration for those tasks.
+
+To validate, first check the pinned dataset commit's `task.toml` and run OpenEnv's
+`--verify-only --require-digest-pin` above. Launch the same pinned spec twice as separate
+runs (see [Local runs](local.md) or [Slurm](slurm.md)); check that both Trials complete
+and their `result.json` records the expected `task_id.git_commit_id` and verifier result.
+Inspect `environment_setup` timing as a supporting signal, not proof of image selection.
+On local Docker or Podman, `docker images --digests` or `podman images --digests` can
+confirm the expected digest is present; compare images before and after each run to check
+for a new Harbor-built `hb__...` task image. For Slurm, inspect the worker's job-local
+Podman storage on its node while the job is running, using the same engine configuration;
+the normal user store is not the worker's store. Results and worker logs do not themselves
+record the pulled digest or successful Compose build output. For definitive evidence,
+trace the worker's engine commands and confirm the prebuilt reference and absence of a
+task build. A pull may recur because Slurm storage is job-local. Run the
+[standalone Harbor oracle and nop checks](#check-it-runs-without-legion) as well.
+
+OpenEnv builds the **task** image only. A separate verifier can instead use
+`[verifier.environment].docker_image`, built and published independently, or Harbor can
+build its verifier Dockerfile at run time. With a verifier image, `tests/Dockerfile`,
+or `tests/docker-compose.yaml`, Harbor treats the tests as bundled and skips uploading
+`tests/`: the image must contain `/tests/test.sh` and its test assets and dependencies.
+With separate mode and neither a verifier image nor a verifier build definition, Harbor
+reuses the task environment and uploads `tests/`. Never include verifier secrets or
+solutions in the task image.
+
+Public `cr.hf.co` images are anonymously pullable. Private images need
+registry credentials available to the container engine: a local Docker or Podman login
+can supply them (`printf '%s' "$HF_TOKEN" | docker login cr.hf.co -u oauth2 --password-stdin`,
+or substitute `podman`). `HF_TOKEN` alone does not configure local Compose or Slurm's
+job-local Podman registry login, including for separate verifiers. OpenEnv can
+publish private repositories with `--private --no-verify-public`, but anonymous preflight
+and HF Sandbox require public images; do not assume private image access on other backends.
+
+Legion's local compute supports `docker`, `podman`, `hf-sandbox`, and `e2b` backends;
+Slurm supports `podman` and `hf-sandbox`; `hf-jobs` supports `hf-sandbox` and `e2b`.
+The Docker and Podman engines use the Harbor prebuilt path above. HF Sandbox requires a
+prebuilt public image and passes its reference to the sandbox service. E2B creates or
+reuses a template from the image, so it performs a template build on first use; registry
+access is provider-dependent and should be validated there. In Harbor 0.25.0, E2B's
+template key hashes `environment/` files when present and ignores `docker_image`. With
+`force_build=false`, changing only the digest while leaving the Dockerfile unchanged can
+reuse an older template. Change the environment contents as well when updating the image
+and verify the new template. Daytona is not a Legion backend.
+
 ## Grade in the verifier
 
 A task grades itself. Its grading lives in `tests/`: Harbor runs `tests/test.sh` after the
