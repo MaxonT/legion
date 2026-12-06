@@ -11,18 +11,22 @@ bucket_id: ${BUCKET_ID}                               # <namespace>/<name>: the 
 compute: hf-jobs
 harness: pi
 naming: consecutive-id                                # agent-00K has the world's seat K-1
-model: Qwen/Qwen3.8-27B
-# [input, output, cached] USD per 1M tokens (router deepinfra, as listed 2026-10): re-read the
-# router's /v1/models before a run, Harbor reports no cost for router models
-pricing: [0.20, 2.50, 0.20]
+model: ${MODEL:-Qwen/Qwen3.8-27B}                   # or Qwen/Qwen3.5-9B with its PRICE_* (README.md)
+# [input, output, cached] USD per 1M tokens on deepinfra via the router, as listed 2026-12-06
+# (Qwen3.5-9B: 0.10, 0.15, 0.10): re-read the router's /v1/models before a run, Harbor reports
+# no cost for router models
+pricing:
+  - ${PRICE_IN:-0.15}
+  - ${PRICE_OUT:-1.875}
+  - ${PRICE_CACHED:-0.0375}
 inference:
   hf_router:
     provider: deepinfra
   api_key_env: HF_INFERENCE_TOKEN                     # inference only: never the workers' HF_TOKEN
 task:
-  repo: https://huggingface.co/datasets/${MS_DATASET}             # HuggingFaceSwarms/minesweeper
+  repo: https://huggingface.co/datasets/${MS_DATASET:-HuggingFaceSwarms/minesweeper}  # private
   selector: ${MS_TASK:-ms-9x9m10-s00-world}                       # a -world task; the world job serves the same one
-  revision: '${MS_TASK_REVISION}'                                 # the dataset commit, for the world job too
+  revision: '${MS_TASK_REVISION:-b251b5ad97fd8f5f9c8230c66debc85cac94c2aa}'  # the private dataset's commit, for the world job too
   secrets: [MS_RECEIPT_KEY]                           # the verifier's: checks the service's signed receipt
 agents:
   count: ${N:-4}
@@ -97,11 +101,13 @@ loop:
     Keep playing until `ms board` says the game is over. If it already says so, reply with one
     line and stop.
   every: turn_end
-  while:
+  while:                                              # token-matched: solo.yaml gets 4x the output
     until: 45m
+    until_from: first_turn                            # not counting the sandboxes' start
     max_rounds: 6
+    agent_output_tokens: ${AGENT_OUTPUT_TOKENS:-65536}  # per agent, thinking included (README.md, "Token-matched")
 limits:
   run_timeout_seconds: 3600
   agent_max_turns: 150                                # model calls per prompt
   budget_usd: 15                                      # the whole run (README.md, "Cost")
-  trial_hours: 1
+  trial_hours: 2                                      # past it a new Trial starts: keep one per game

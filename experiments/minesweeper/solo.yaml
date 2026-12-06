@@ -1,21 +1,25 @@
 # Minesweeper, one agent: the same `-world` task, game service and grading as team.yaml (README.md),
-# with one agent and no message board, so solo and team runs differ only in the team. The board
+# with one agent and no message board. Token-matched: the agent may spend the whole team's output
+# (4 x team.yaml's per-agent cap), with more rounds and a longer clock to spend it. The board
 # still lives in the world job, so the minefield never enters the sandbox.
 name: ${RUN_NAME}
 bucket_id: ${BUCKET_ID}
 compute: hf-jobs
 harness: pi
 naming: consecutive-id                                # agent-001 has the world's seat 0
-model: Qwen/Qwen3.8-27B
-pricing: [0.20, 2.50, 0.20]                           # as team.yaml
+model: ${MODEL:-Qwen/Qwen3.8-27B}
+pricing:                                              # as team.yaml
+  - ${PRICE_IN:-0.15}
+  - ${PRICE_OUT:-1.875}
+  - ${PRICE_CACHED:-0.0375}
 inference:
   hf_router:
     provider: deepinfra
   api_key_env: HF_INFERENCE_TOKEN
 task:
-  repo: https://huggingface.co/datasets/${MS_DATASET}
+  repo: https://huggingface.co/datasets/${MS_DATASET:-HuggingFaceSwarms/minesweeper}
   selector: ${MS_TASK:-ms-9x9m10-s00-world}
-  revision: '${MS_TASK_REVISION}'
+  revision: '${MS_TASK_REVISION:-b251b5ad97fd8f5f9c8230c66debc85cac94c2aa}'
   secrets: [MS_RECEIPT_KEY]
 agents:
   count: 1
@@ -77,11 +81,13 @@ loop:
     Keep playing until `ms board` says the game is over. If it already says so, reply with one
     line and stop.
   every: turn_end
-  while:
-    until: 45m
-    max_rounds: 6
+  while:                                              # token-matched: the team's total output (4 x team.yaml's)
+    until: 90m                                        # one agent needs longer to spend the team's tokens
+    until_from: first_turn
+    max_rounds: 10
+    agent_output_tokens: ${SOLO_OUTPUT_TOKENS:-262144}
 limits:
-  run_timeout_seconds: 3600
+  run_timeout_seconds: 6600
   agent_max_turns: 150
   budget_usd: 8
-  trial_hours: 1
+  trial_hours: 2

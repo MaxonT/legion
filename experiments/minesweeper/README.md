@@ -1,8 +1,8 @@
 # minesweeper
 
 A team clears one shared Minesweeper board: `team.yaml` runs N agents (default 4), `solo.yaml` one,
-on the same board and plumbing, so solo and team runs differ only in the team. Each agent is a
-Trial of a `-world` task of the minesweeper dataset (`HuggingFaceSwarms/minesweeper`, pinned by
+on the same board and plumbing, token-matched (below). Each agent is a Trial of a `-world` task
+of the private minesweeper dataset (`HuggingFaceSwarms/minesweeper`, pinned by
 `MS_TASK_REVISION`) in its own E2B sandbox; one worker and the controller run on HF Jobs.
 
 The board is a game service (the dataset's `world/serve.sh`, standard library Python) in one
@@ -27,6 +27,17 @@ play goes on (`on_mine = continue`).
   needs a compose sidecar, which sandboxes do not have. The world job stops itself `MS_DRAIN_S`
   (900) seconds after the game ends.
 
+**Token-matched.** Each team agent may spend `AGENT_OUTPUT_TOKENS` (X = 65,536) output tokens,
+thinking included; the solo agent may spend the team's total, `SOLO_OUTPUT_TOKENS` (4X =
+262,144), with 10 rounds instead of 6 and 90 instead of 45 minutes (both counted from the first
+turn) to spend it, as the s3-maze token-matched set did. Pi clamps each call to what is left and
+the gateway refuses calls past the cap. Why X = 64k: a 9 x 9 game takes one agent roughly 15-50
+model calls of 1-5k output tokens with Qwen3.8-27B thinking, so 4X (262k) covers a solo game
+at the top of that range and the team's 4 x 64k leaves room for board posts and collisions. A
+12 x 12 board takes about twice the moves, so there the cap starts to bind. Set both variables
+to change X (keep SOLO = 4 x AGENT). Another model: `MODEL=Qwen/Qwen3.5-9B PRICE_IN=0.10
+PRICE_OUT=0.15 PRICE_CACHED=0.10` (deepinfra; it thinks by default).
+
 `team.md` asks agents to claim cells on the board before revealing them; remove `team_file` for
 the neutral condition. The dataset's other flavour, `ms-…-sNN` (no `-world`), puts the board in
 the task's own sidecar for plain `harbor run` on docker or podman.
@@ -41,17 +52,18 @@ the task's own sidecar for plain `harbor run` on docker or podman.
 - `MS_ENV_SECRET`, `MS_RECEIPT_KEY`: new for each run (`openssl rand -hex 24`). The first seeds
   every seat's credential (workers and the world job); the second signs and checks receipts
   (the world job and the verifiers). Neither reaches an agent.
-- `MS_DATASET` (`HuggingFaceSwarms/minesweeper`), `MS_TASK_REVISION` (its commit),
-  `MS_TASK` (a `-world` task, default `ms-9x9m10-s00-world`), `RUN_NAME` (the swarm, the world
+- `MS_DATASET` (default `HuggingFaceSwarms/minesweeper`, private), `MS_TASK_REVISION` (default:
+  the pinned commit), `MS_TASK` (a `-world` task, default `ms-9x9m10-s00-world`), `RUN_NAME` (the swarm, the world
   job's network group and export folder), `BUCKET_ID` (`<your-username>/<name>`),
   `BOARD_SPACE` (team only: a fresh bare Space name per run). `legion init` writes every
   `${VAR}` of the spec into `run.env`. For another team size set `N` in both the launch and the
   world job (`-e N=...`): the world job's launcher reads the roster from the spec.
 
-**Cost** (estimates for one 9 x 9 game; see the smoke plan for the arithmetic): router tokens
-about $1-2 solo and $3-6 for four agents with Qwen3.8-27B on DeepInfra (`limits.budget_usd` 8 and
-15 cap them); E2B well under $1; HF Jobs (controller, worker and world job on CPU, about an hour)
-well under $1. A 12 x 12 board takes about twice the moves.
+**Cost** (one 9 x 9 game, Qwen3.8-27B on deepinfra at $0.15 / $1.875 per 1M input / output):
+the output caps bound router tokens at about $0.50 of output per run (4 x 64k = 262k tokens) plus
+the input, which re-reads the growing context each call; `limits.budget_usd` (8 solo, 15 team)
+is a backstop. E2B well under $1; HF Jobs (controller, worker and world job on CPU, about an
+hour) well under $1. Qwen3.5-9B costs about a tenth of that in tokens.
 
 **Launch** (team; for solo use `solo.yaml` as the spec and skip `BOARD_SPACE`)
 
@@ -60,14 +72,16 @@ Use an `hf` CLI whose `hf jobs run` has `--network-group` and `--network-alias`.
 ```sh
 # 1. legion's wheel from this checkout, and the run folder
 W=$(uv run scripts/publish-wheel.sh "hf://buckets/<your-username>/legion/dist")
-export RUN_NAME=ms-team-1 MS_DATASET=HuggingFaceSwarms/minesweeper MS_TASK_REVISION=<commit> \
+export RUN_NAME=ms-team-1 MS_DATASET=HuggingFaceSwarms/minesweeper \
+  MS_TASK_REVISION=b251b5ad97fd8f5f9c8230c66debc85cac94c2aa \
   MS_TASK=ms-9x9m10-s00-world BUCKET_ID=<your-username>/legion-runs BOARD_SPACE=ms-board-<random>
 export MS_ENV_SECRET=$(openssl rand -hex 24) MS_RECEIPT_KEY=$(openssl rand -hex 24)
 mkdir -p runs && rm -rf runs/ms-source && cp -R experiments/minesweeper runs/ms-source
 mv runs/ms-source/team.yaml runs/ms-source/spec.yaml && rm runs/ms-source/solo.yaml
+export E2B_API_KEY HF_INFERENCE_TOKEN    # the launch passes them to the controller as secrets
 uv run legion init $PWD/runs/$RUN_NAME --from runs/ms-source --name $RUN_NAME
 # 2. the world job, in the run's network group as `minesweeper` (the spec's upstream); nothing public
-hf jobs run --detach --name $RUN_NAME-world --flavor cpu-basic --timeout 2h \
+hf jobs run --detach --name $RUN_NAME-world --flavor cpu-basic --timeout 3h \
   --network-group $RUN_NAME --network-alias minesweeper \
   --secrets MS_ENV_SECRET --secrets MS_RECEIPT_KEY \
   -e MS_TASK=$MS_TASK -e MS_EXPORT_DIR=/out/$RUN_NAME \
