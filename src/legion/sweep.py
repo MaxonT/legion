@@ -1524,6 +1524,13 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
             model = resolved[0][0]
         if cfg.inference is None:
             inference = resolved[0][1]
+    elif cfg.inference is None and recorded and all(recorded) and all(value[0] == model for value in recorded):
+        # Managed servers: their URLs end with the runs, but the selector samples as the workers
+        # did, with the sampling their controllers resolved (the Hub's defaults included).
+        sampled = [Inference.model_validate(value[1]).sampling_params() for value in recorded]
+        if any(value != sampled[0] for value in sampled[1:]):
+            raise ValueError('selector: solo runs disagree on resolved sampling; set selector.inference')
+        inference = inference.with_sampling(sampled[0])
     cache = root / cfg.cache
     if not cache.resolve().is_relative_to(root.resolve()) or cache.is_symlink():
         raise ValueError('selector.cache must be inside the sweep root without symlinks')
@@ -1571,8 +1578,9 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
         if cfg.model is None and any(value[0] != model for value in live):
             raise ValueError('selector: managed solo runs disagree on resolved model')
         live = [value for value in live if value[0] == model]
-        def without_window(block):
-            return cache_inference(block.model_copy(update={'context_window': None}))
+        def without_window(block):  # nor the sampling the solo runs' controllers resolved
+            return cache_inference(block.model_copy(update={
+                'context_window': None, 'temperature': None, 'top_p': None, 'top_k': None}))
         if cfg.inference is None and any(without_window(value[1]) != without_window(inference) for value in live):
             raise ValueError('selector: managed solo runs disagree on resolved inference')
         if cfg.inference is not None:
@@ -1584,7 +1592,10 @@ def _run_selector(plan: Plan, root: Path, rows: list[dict], say: Callable[[str],
             windows = [block.context_window for _, block in live if block.context_window is not None]
             if inference.context_window is not None:
                 windows.append(inference.context_window)
-            resolved = live[0][1].model_copy(update={'urls': urls, 'context_window': min(windows) if windows else None})
+            # selector.inference keeps its own sampling and borrows only the servers and window;
+            # without it the selector samples as the workers' controllers resolved
+            base = live[0][1] if cfg.inference is None else inference
+            resolved = base.model_copy(update={'urls': urls, 'context_window': min(windows) if windows else None})
             options['inference'] = resolved
             calculate(options)
         else:

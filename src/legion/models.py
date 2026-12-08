@@ -10,7 +10,7 @@ import hashlib
 import ipaddress
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Any, Literal, NamedTuple
@@ -193,7 +193,7 @@ DEFAULT_SERVER_TIMEOUT = "2h"
 # tool-calling flags, which are named fields. `api_key`: the jobs proxy drops `Authorization`,
 # so vLLM would refuse every request (the proxy's HF-token check is the authentication).
 VLLM_OWNED = ("host", "port", "served_model_name", "model", "api_key", "enable_auto_tool_choice",
-              "tool_call_parser", "reasoning_parser")
+              "tool_call_parser", "reasoning_parser", "revision")
 _VLLM_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
@@ -242,6 +242,7 @@ class HFJobs(BaseModel):
                 named = name in HFJobs.model_fields
                 raise ValueError(f"vllm_args {entry!r}: " + (
                     f"set hf_jobs.{name} instead" if named else
+                    "set inference.revision instead" if name == "revision" else
                     "the jobs proxy drops Authorization, so vLLM would refuse every request; "
                     "the proxy's HF-token check authenticates" if name == "api_key" else
                     "legion sets it"))
@@ -290,6 +291,34 @@ _HOSTED_CHAT_ENDPOINTS = frozenset({
     "api.openai.com", "api.anthropic.com", "router.huggingface.co", "openrouter.ai",
     "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
 })
+# Hosted APIs that serve their own models: no Hub revision can be pinned there
+_NO_REVISION_HOSTS = _HOSTED_CHAT_ENDPOINTS | {"generativelanguage.googleapis.com"}
+
+
+SAMPLING_FIELDS = ("temperature", "top_p", "top_k")
+# Pi sends `samplingParams` on these wire APIs only (pi-ai's resolveSamplingParams)
+SAMPLING_APIS = ("openai_chat_completions", "vllm_chat_completions", "openai_responses")
+# Hosted endpoints that reject `top_k`
+_NO_TOP_K_HOSTS = frozenset({"api.openai.com"})
+# A Hub model repo id (`org/name`), which a hosted API's model names (`gpt-*`, `claude-*`) are not
+HUB_REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
+# A Hub revision: a branch, tag or commit (`refs/pr/1` included); safe as a CLI argument
+REVISION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}")
+
+
+def sampling_error(inference: Inference) -> str | None:
+    """Why the block's explicit sampling cannot be sent as written, or None."""
+    given = list(inference.sampling_params())
+    if not given:
+        return None
+    if inference.api_format not in SAMPLING_APIS:
+        return (f"{', '.join(given)}: Pi sends sampling settings on OpenAI Chat Completions "
+                f"and Responses only, not {inference.api_format}")
+    if inference.top_k is not None and (inference.api_format == "openai_responses" or any(
+            (urlsplit(url).hostname or "").rstrip(".") in _NO_TOP_K_HOSTS
+            for url in inference.urls or [])):
+        return "top_k: the OpenAI API does not take it; leave it unset"
+    return None
 
 
 class Inference(BaseModel):
@@ -321,6 +350,17 @@ class Inference(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1, strict=True)  # strict: `true` is no 1
     """Per-request output cap, passed to Pi as `maxTokens`; distinct from
     `loop.while.agent_output_tokens` (a cumulative per-agent budget across turns)."""
+    # Sampling (Pi harness, OpenAI Chat Completions or Responses only; docs/open-models.md
+    # "Sampling"). None: the model's Hub generation_config.json when the controller finds
+    # one, else the server's or provider's default. Sent as Pi's `samplingParams`.
+    temperature: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)
+    top_k: int | None = Field(default=None, ge=1, strict=True)  # strict: `true` is no 1
+    # The model's Hub revision (branch, tag or commit) the servers serve: hf_jobs starts vLLM at
+    # it, a server you run (`urls`) is declared to serve it. The controller reads the model's
+    # generation_config.json there, and the tracker records it. None: unpinned (main), never
+    # guessed. Not on the HF router, whose providers serve their own copy.
+    revision: str | None = None
     # urls only: scrape each server's vLLM `/metrics` into the health snapshots (docs/health.md)
     metrics: bool = False
     # On vLLM Chat Completions: None inherits, off disables and on enables at the model's effort.
@@ -375,6 +415,24 @@ class Inference(BaseModel):
     def _empty_effort(cls, v: Any) -> Any:
         return None if v == "" else v  # `${REASONING_EFFORT:-}` left unset
 
+    @field_validator("revision", mode="before")
+    @classmethod
+    def _revision(cls, v: Any) -> Any:
+        if v == "":
+            return None  # `${MODEL_REVISION:-}` left unset
+        if isinstance(v, str) and not (REVISION_RE.fullmatch(v) and ".." not in v
+                                       and "//" not in v and not v.endswith((".", "/"))):
+            raise ValueError(f"revision {v!r}: a Hub branch, tag or commit (letters, digits, "
+                             "`.`, `_`, `-`, `/`; e.g. main, v1.0 or a 40-hex commit)")
+        return v
+
+    @field_validator("temperature", "top_p", mode="before")
+    @classmethod
+    def _sampling_number(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("must be a number, not a boolean")  # noqa: TRY004 (pydantic wants ValueError)
+        return None if v == "" else v  # `${TEMPERATURE:-}` left unset
+
     @model_validator(mode="after")
     def _one(self) -> Inference:
         given = [k for k in ("hf_router", "urls", "hf_jobs") if getattr(self, k) is not None]
@@ -400,7 +458,26 @@ class Inference(BaseModel):
         if self.metrics and not self.preflight:
             raise ValueError("metrics is scraped by the controller, which preflight: false "
                              "keeps off these endpoints")
+        if error := sampling_error(self):
+            raise ValueError(error)
+        if self.revision is not None and self.hf_router is not None:
+            raise ValueError("revision: the HF router's providers serve their own copy of a "
+                             "model and take no revision; pin one with urls or hf_jobs")
+        if self.revision is not None and any(
+                (urlsplit(url).hostname or "").rstrip(".") in _NO_REVISION_HOSTS
+                for url in self.urls or []):
+            raise ValueError("revision: a hosted API serves its own models and takes no revision")
         return self
+
+    def sampling_params(self) -> dict[str, float | int]:
+        """The sampling fields that are set, as the request body names them."""
+        return {k: v for k in SAMPLING_FIELDS if (v := getattr(self, k)) is not None}
+
+    def with_sampling(self, defaults: Mapping[str, float | int]) -> Inference:
+        """The block with `defaults` filling the sampling fields it leaves unset."""
+        update = {k: v for k, v in defaults.items()
+                  if k in SAMPLING_FIELDS and v is not None and getattr(self, k) is None}
+        return self.model_copy(update=update) if update else self
 
     @property
     def uses_vllm_chat(self) -> bool:
@@ -517,6 +594,16 @@ class ResolvedModel(BaseModel):
     # providers with tools), else `inference.context_window`. Pinned by the controller's apply
     # (controller/inference.py); None before that.
     context_window: int | None = None
+    # The sampling Pi sends: `inference`'s own, then for an open-weights model the Hub's
+    # generation_config.json defaults, filled in by the controller's apply
+    # (controller/inference.py "sampling"). None: not sent (the server's default).
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+
+    def sampling_params(self) -> dict[str, float | int]:
+        """The sampling fields that are set: what Pi and the selector send."""
+        return {k: v for k in SAMPLING_FIELDS if (v := getattr(self, k)) is not None}
 
     @property
     def qualified(self) -> str:
@@ -1434,6 +1521,9 @@ class SwarmSpec(BaseModel):
             if old is not None and (old.inference.unpinned().held(), old.model_id) == (
                     new.inference.held(), new.model_id):
                 new.context_window = old.context_window
+                for field in SAMPLING_FIELDS:  # the Hub's defaults, as the controller pinned them
+                    if getattr(new, field) is None:
+                        setattr(new, field, getattr(old, field))
                 if new.inference.hf_jobs is not None:
                     new.inference = new.inference.model_copy(update={"urls": old.inference.urls})
         if self.mode == "parallel" and (
@@ -1611,7 +1701,13 @@ def resolve_model(spec: SwarmSpec, type_spec: TypeSpec, *, type_name: str = "?")
         raise ValueError(f"types.{type_name}.model: {model!r}: the HF router takes a plain Hub id "
                          "(e.g. Qwen/Qwen3.8-27B); name the provider in "
                          "inference.hf_router.provider")
-    inference.check_reasoning(type_spec.harbor.config.get("harness", "pi"), model, where)
+    harness = type_spec.harbor.config.get("harness", "pi")
+    inference.check_reasoning(harness, model, where)
+    if inference.revision is not None and not HUB_REPO_RE.fullmatch(model):
+        raise ValueError(f"{where}.revision: {model!r} is not a Hub model id (org/name)")
+    if harness != "pi" and (given := inference.sampling_params()):
+        raise ValueError(f"{where}: {', '.join(given)}: harness {harness} does not take "
+                         "sampling settings (Pi only)")
     return ResolvedModel(
         provider_name=where,
         inference=inference,
@@ -1620,6 +1716,7 @@ def resolve_model(spec: SwarmSpec, type_spec: TypeSpec, *, type_name: str = "?")
         model_id=model,
         reasoning=type_spec.reasoning,
         pricing=list(type_spec.pricing or ZERO_PRICING),
+        **inference.sampling_params(),
     )
 
 

@@ -37,11 +37,14 @@ PROBE_TIMEOUT_S = 10.0
 JOB_ENV = {"HF_HUB_DISABLE_PROGRESS_BARS": "1"}
 
 
-def vllm_command(model: str, block: HFJobs, max_working: int | None, gpus: int) -> list[str]:
-    """`vllm serve` for one replica. legion owns the address, the served name and the tool
-    flags; `max_num_seqs` (the block's max_working) and `tensor_parallel_size` (the flavor's
-    GPUs, divided by any data or pipeline parallel size set) are filled in unless `vllm_args`
-    sets them; every `vllm_args` entry is a flag (`true`/`false`: --flag/--no-flag)."""
+def vllm_command(model: str, block: HFJobs, max_working: int | None, gpus: int,
+                 revision: str | None = None) -> list[str]:
+    """`vllm serve` for one replica. legion owns the address, the served name, the tool flags
+    and the model's `--revision` (`inference.revision`), with `--tokenizer-revision` the same
+    unless `vllm_args` names a tokenizer or its revision; `max_num_seqs` (the block's
+    max_working) and `tensor_parallel_size` (the flavor's GPUs, divided by any data or pipeline
+    parallel size set) are filled in unless `vllm_args` sets them; every `vllm_args` entry is a
+    flag (`true`/`false`: --flag/--no-flag)."""
     given = {vllm_arg_key(e): e.split("=", 1)[1].strip() for e in block.vllm_args}
     split = int(given.get("data_parallel_size", 1)) * int(given.get("pipeline_parallel_size", 1))
     args = {"tensor_parallel_size": str(max(1, gpus // max(1, split)))}
@@ -53,6 +56,10 @@ def vllm_command(model: str, block: HFJobs, max_working: int | None, gpus: int) 
            "--enable-auto-tool-choice", "--tool-call-parser", block.tool_call_parser]
     if block.reasoning_parser:
         cmd += ["--reasoning-parser", block.reasoning_parser]
+    if revision is not None:
+        cmd += ["--revision", revision]
+        if not {"tokenizer", "tokenizer_revision"} & given.keys():  # a value, never a bool flag
+            cmd += ["--tokenizer-revision", revision]
     for key, value in args.items():
         flag = "--" + key.replace("_", "-")
         cmd += [flag] if value == "true" else [f"--no-{flag[2:]}"] if value == "false" else [
@@ -147,7 +154,7 @@ class HFJobsServers:
         try:
             if missing:
                 command = vllm_command(group.model, block, group.max_working,
-                                       self.gpus(block.flavor))
+                                       self.gpus(block.flavor), group.revision)
                 timeout = int(parse_duration(block.timeout or DEFAULT_SERVER_TIMEOUT)
                               .total_seconds())
             for replica in missing:

@@ -262,6 +262,16 @@ def test_selector_sends_no_temperature_and_a_full_turn_budget(effort, window, fi
         assert 14000 < len(requests[0]['messages'][1]['content']) < 14500
 
 
+@respx.mock
+def test_selector_sends_its_blocks_sampling():
+    route = respx.post('http://test/v1/chat/completions').mock(return_value=httpx.Response(
+        200, json={'choices': [{'message': {'content': '<choice>2</choice>'}}]}))
+    inference = Inference(urls=['http://test/v1'], temperature=0.6, top_p=0.95, top_k=20)
+    assert choose([('a', None), ('b', None)], model='m', inference=inference, usage=[]) == 1
+    request = json.loads(route.calls[0].request.content)
+    assert (request['temperature'], request['top_p'], request['top_k']) == (0.6, 0.95, 20)
+
+
 def test_a_cache_from_before_server_sampling_is_refused(tmp_path):
     inference = Inference(urls=['http://test/v1'], max_tokens=64)
     cache = tmp_path / 'old.jsonl'  # an earlier legion's: it sent temperature 0
@@ -515,6 +525,21 @@ def test_selector_concurrency_is_bounded():
     respx.post('http://test/v1/chat/completions').mock(side_effect=answer)
     select(_solo_pool(), sizes=[2], model='m', inference=Inference(urls=['http://test/v1'], max_working=2), draws=4)
     assert peak == 2
+
+
+@respx.mock
+@pytest.mark.parametrize('change', [{'revision': 'checkpoint-200'}, {'temperature': 1.0}])
+def test_a_cache_is_refused_for_another_revision_or_sampling(tmp_path, change):
+    """The model's weights and its sampling are the selector's: a cache made on checkpoint-100
+    never answers for checkpoint-200, nor one made at another temperature."""
+    respx.post('http://a/v1/chat/completions').mock(return_value=httpx.Response(200, json={
+        'choices': [{'message': {'content': '1'}}]}))
+    path = tmp_path / 'cache.jsonl'
+    block = Inference(urls=['http://a/v1'], revision='checkpoint-100', temperature=0.6)
+    select(_solo_pool(), sizes=[2], model='org/m', inference=block, draws=1, cache=path)
+    with pytest.raises(ValueError, match='selector configuration differs from cache'):
+        select(_solo_pool(), sizes=[2], model='org/m', inference=block.model_copy(update=change),
+               draws=1, cache=path)
 
 
 @respx.mock
