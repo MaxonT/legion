@@ -2,6 +2,7 @@
 in any form, nothing read through a symlink, and unfinished attempts shown as such."""
 
 import json
+import os
 import re
 import shutil
 from datetime import UTC, datetime
@@ -17,6 +18,7 @@ from harbor.viewer.server import create_app
 from typer.testing import CliRunner
 
 from legion import cli, export, latency, redact
+from legion.harbor.spec import Spec
 from legion.redact import write_scrubbed
 
 RUN = "sweep-abc-cell-r0"
@@ -367,7 +369,8 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     assert (meta["model_id"], meta["mode"], meta["arms"]) == ("org/m", "serial", ["solo-s1"])
     assert (meta["status"], meta["total_samples"], meta["scored_samples"]) == ("success", 1, 1)
     assert meta["started_at"].startswith("2001-09-09T01:46:40")
-    assert meta["revision"] is None and meta["context_length"] is None  # no spec names them
+    assert meta["context_length"] is None  # no spec names it
+    assert not {"revision", "temperature", "completed_samples", "error_types"} & meta.keys()
 
     def legion(path):  # legion results --json, by accuracy and by reward
         return {m: json.loads(json.dumps(comparison.compare([path], metric=m)["arms"]))
@@ -376,6 +379,7 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
     def copied(leaf):  # summary.json's scores: (arm, metric, value, ci95, tasks)
         doc = json.loads(store.files[f"{leaf}/summary.json"])
         assert doc["primary_metric"] == doc["metrics"][0]  # the one accuracy entry
+        assert not any("stderr" in m for m in doc["metrics"])  # params has the ci95
         return [(m["reducer"], m["name"], m["value"], m["params"]["ci95"], m["params"]["tasks"])
                 for m in doc["metrics"] if m["name"] in ("accuracy", "reward")]
 
@@ -467,6 +471,68 @@ def test_track_uploads_one_leaf_per_arm_once(tmp_path, hub):
                                        "--push-to-hub"])
     assert res.exit_code == 0 and "not tracked: arm serial (0 scored tasks of 1)" in res.output
     assert not store.files  # an empty leaf is never uploaded
+
+
+def test_track_hashes_a_sweeps_staged_folders_by_content_not_path(tmp_path, hub):
+    """A Slurm sweep stages tools_dir and resources_dir in each cell's experiment/: cells whose
+    folders hold the same files share one spec_digest and one spec in manifest.json, and a cell
+    whose folder differs gets its own digest."""
+    stores, _ = hub
+    staged = "tools_dir: tools\nresources_dir: resources\n"  # resolved per cell by Spec.load
+    root = tracked_sweep(tmp_path / "sweep", [(None, p, staged, 1.0) for p in ("p1", "p2", "p3")])
+    specs = sorted(root.glob("c*/*/experiment/spec.yaml"))
+    for spec in specs:
+        write(spec.parent / "tools/check.py", "def run():\n    return 1\n")
+        write(spec.parent / "resources/notes.py", "NOTES = 'same'\n")
+    assert len({(s.tools_dir, s.resources_dir) for s in map(Spec.load, specs)}) == 3  # own paths
+
+    def track(out):
+        res = CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / out),
+                                           "--push-to-hub"])
+        assert res.exit_code == 0, res.output
+        store = stores["me/legion-evals"]
+        (leaf,) = tracked_leaves(store)
+        files, store.files = store.files, {}  # the next export's leaf alone
+        return (res.output, json.loads(files[f"{leaf}/summary.json"])["metadata"],
+                json.loads(files[f"{leaf}/manifest.json"]))
+
+    output, meta, manifest = track("same")
+    assert "pools runs" not in output
+    assert meta["spec_digest"] and list(manifest["specs"]) == [meta["spec_digest"]]
+    assert [r[3] for r in manifest["runs"]] == [meta["spec_digest"]] * 3
+    write(specs[0].parent / "resources/notes.py", "NOTES = 'other'\n")  # one cell's differs
+    output, meta, manifest = track("other")
+    assert "pools runs whose spec_digest differ" in output and meta["spec_digest"] is None
+    assert len(manifest["specs"]) == 2 and len({r[3] for r in manifest["runs"]}) == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads an unreadable file")
+def test_track_skips_a_run_whose_folders_are_outside_it_or_unreadable(tmp_path, hub):
+    """A Slurm run's spec_digest hashes the tools_dir and resources_dir its spec sets only inside
+    the run: one outside it (an absolute path, `../`, a link out) or unreadable skips that run's
+    arm, and the other arms are still tracked."""
+    stores, _ = hub
+    outside = tmp_path / "outside"
+    write(outside / "check.py", "SECRET = 1\n")
+    staged = "tools_dir: tools\nresources_dir: resources\n"
+    root = tracked_sweep(tmp_path / "sweep", [
+        ("good", "p1", staged, 1.0), ("absolute", "p1", f"tools_dir: {outside}\n", 1.0),
+        ("parent", "p1", "resources_dir: ../../../../outside\n", 1.0),  # experiment/ up to tmp_path
+        ("link", "p1", "resources_dir: ../linked\n", 1.0), ("unreadable", "p1", staged, 1.0)])
+    for n in (0, 4):
+        write(root / f"c{n}/sweep-abc-c{n}-r0/experiment/tools/check.py", "X = 1\n")
+    (root / "c3/sweep-abc-c3-r0/linked").symlink_to(outside)  # in the run, out of its reach
+    (root / "c4/sweep-abc-c4-r0/experiment/tools/check.py").chmod(0)
+    res = CliRunner().invoke(cli.app, ["export", str(root), "--output_dir", str(tmp_path / "out"),
+                                       "--push-to-hub"])
+    assert res.exit_code == 0 and res.output.count("tracked: hf://") == 1, res.output
+    for n, field in ((1, "tools_dir"), (2, "resources_dir"), (3, "resources_dir")):
+        assert f"sweep-abc-c{n}-r0 (broken spec: {field}: {outside} is not a folder inside the run)" \
+            in res.output
+    assert "sweep-abc-c4-r0 (broken spec: [Errno 13] Permission denied" in res.output
+    (leaf,) = tracked_leaves(stores["me/legion-evals"])
+    meta = json.loads(stores["me/legion-evals"].files[f"{leaf}/summary.json"])["metadata"]
+    assert meta["arms"] == ["good"] and meta["spec_digest"]
 
 
 def test_track_never_mixes_two_exports_in_one_leaf(tmp_path, hub):
@@ -583,7 +649,9 @@ def test_track_refuses_unsettled_sweeps_and_reads_every_run_shape(sweep, tmp_pat
     assert config["stop_on_success"] is False and config["dataset_config"] is None
     _, parts, config = describe(dataset="aime@1")  # the benchmark is the dataset's, not the repo's
     assert parts[3] == "aime" and config["dataset_config"] == "aime@1"
-    assert describe("inference:\n  hf_router: {}\n")[2]["inference_endpoint"] == {}
+    assert describe("inference:\n  hf_router: {}\n")[2]["inference_endpoint"] == {"hf_router": {}}
+    served = "inference:\n  urls: [http://10.0.0.1:8000/v1]\n  api_format: vllm_chat_completions\n"
+    assert describe(served)[2]["inference_endpoint"] is None  # a node's address, not config
     asked, _, config = describe("inference:\n  context_window: 8192\n")  # the spec's window
     (name, agent), = asked["types"].items()
     served = {**agent, "resolved_model": {**agent["resolved_model"], "context_window": 32768}}
