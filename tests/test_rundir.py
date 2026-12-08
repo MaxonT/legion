@@ -543,6 +543,31 @@ def test_world_conformance_when_up(tmp_path, monkeypatch):
     assert calls[:2] == ["http://node7:7860/healthz", ("http://node7:7860", "w")]
 
 
+def test_world_of_a_harbor_run_is_checked(tmp_path, monkeypatch):
+    """A Harbor spec has no `world:` block: its world is `resources.world` (docs/world.md)."""
+    from types import SimpleNamespace as NS
+
+    import httpx
+
+    def spec(world):
+        return NS(world=None, types={"plain": NS(harbor=None),
+                                     "a": NS(harbor=NS(resources={"world": world}))})
+
+    calls = []
+    monkeypatch.setattr(httpx, "get", lambda url, timeout: calls.append(url))
+    monkeypatch.setattr("legion.world.doctor.doctor",
+                        lambda url, token: (calls.append((url, token)) or ["manifest ok"], False))
+    c = rundir.check_world(spec({"url": "http://w.example:8000", "token_env": "MY_WORLD_TOKEN"}),
+                           {"MY_WORLD_TOKEN": "w"}, tmp_path)
+    assert c.ok is True and c.lines == ["manifest ok"]
+    assert calls == ["http://w.example:8000/healthz", ("http://w.example:8000", "w")]
+    calls.clear()  # the resource's default token_env
+    rundir.check_world(spec({"url": "http://w.example:8000"}), {"LEGION_WORLD_TOKEN": "d"}, tmp_path)
+    assert calls[1] == ("http://w.example:8000", "d")
+    # an env world (no url) has no world server to check
+    assert rundir.check_world(spec({"env": {}}), {}, tmp_path).ok is None
+
+
 def test_run_dir_resolution(tmp_path, monkeypatch):
     run = tmp_path / "r"
     (run / "hosts").mkdir(parents=True)

@@ -783,9 +783,14 @@ def check_world(spec: SwarmSpec, env: Mapping[str, str], run_dir: Path) -> Check
     from legion.world.protocol import WORLD_HOST_VAR, fill_host
 
     w = spec.world
-    if w is None or not w.url:
-        return Check("world", None, "no world.url")
-    url = w.url
+    if w is not None and w.url:
+        url, token_env = w.url, w.token_env or "LEGION_WORLD_TOKEN"
+    else:  # a Harbor run's world: its `resources.world` (a Harbor spec has no `world:` block)
+        rw = next((r for ts in spec.types.values() if ts.harbor
+                   if (r := ts.harbor.resources.get("world") or {}).get("url")), None)
+        if rw is None:
+            return Check("world", None, "no world.url")
+        url, token_env = rw["url"], rw.get("token_env") or "LEGION_WORLD_TOKEN"
     if WORLD_HOST_VAR in url:
         hf = run_dir / "hosts" / "world.host"
         host = hf.read_text(encoding="utf-8").strip() if hf.is_file() else ""
@@ -796,7 +801,7 @@ def check_world(spec: SwarmSpec, env: Mapping[str, str], run_dir: Path) -> Check
         httpx.get(url.rstrip("/") + "/healthz", timeout=5)
     except httpx.HTTPError:
         return Check("world", None, f"skipped: the world is not up ({url} does not answer)")
-    lines, failed = doctor(url, env.get(w.token_env or "LEGION_WORLD_TOKEN"))
+    lines, failed = doctor(url, env.get(token_env))
     return Check("world", not failed, f"{url} conformance", lines)
 
 
