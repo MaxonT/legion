@@ -807,12 +807,20 @@ def test_native_parallel_reward_compares_worker_latency_and_paired_counts(tmp_pa
     assert result.exit_code == 0, result.output
     reward = json.loads(result.output)
     assert reward['metric'] == 'reward'
-    assert set(reward['arms']) == {'serial', 'Parallel@2'}
+    assert set(reward['arms']) == {'serial', 'Parallel@2', 'S1', 'Select@2'}
     parallel = reward['arms']['Parallel@2']
     assert parallel['reward']['mean'] == pytest.approx(.625)
     assert parallel['latency_s']['mean'] == 6.5
     assert parallel['tokens'] == {'output_mean': 20, 'total_mean': 30}
-    pair, = reward['pairwise']
+    # The continuous-reward breakdown: the mean Trial at one Trial's cost and the selector's
+    # chosen Trial (agent a, reward 1), each at its own clock and tokens.
+    s1, chosen = (reward['arms'][a] for a in ('S1', 'Select@2'))
+    assert (s1['kind'], chosen['kind']) == ('solo', 'select')
+    assert s1['reward']['mean'] == pytest.approx(.625) and s1['tokens'] == {'output_mean': 10, 'total_mean': 15}
+    assert s1['latency_s']['mean'] == pytest.approx((12 + 6 + 1 + .5) / 4)  # mean agent clock
+    assert chosen['reward']['mean'] == 1 and chosen['latency_s']['mean'] == 40
+    assert chosen['tokens'] == {'output_mean': 23, 'total_mean': 38}
+    pair = next(p for p in reward['pairwise'] if (p['baseline'], p['arm']) == ('serial', 'Parallel@2'))
     assert pair['reward']['tasks'] == pair['paired_tasks'] == 3
     assert pair['latency']['tasks'] == pair['speedup']['tasks'] == 2
     assert pair['speedup']['mean'] == pytest.approx(10 / 13)
@@ -830,6 +838,28 @@ def test_native_parallel_reward_compares_worker_latency_and_paired_counts(tmp_pa
     assert json.loads(standalone.output) == reward
 
 
+@pytest.mark.parametrize('race_first', [False, True])
+def test_named_reward_export_mixing_ordinary_and_race_parallel_runs(tmp_path, race_first):
+    """Ordinary and first-success parallel runs of one size share `Parallel@k`'s group in either
+    row order, so a named reward export is one arm."""
+    cohorts = []
+    for job, race, task in [('plain', False, 'x'), ('race', True, 'y')]:
+        cohorts.append([{'job': job, 'task': task, 'trial': 't1', 'agent': agent, 'reward': reward,
+                         'mode': 'parallel', 'planned_agents': 2, 'stop_on_success': race,
+                         'new_prefill': 0, 'latency_complete': True, 'latency_s': 5}
+                        for agent, reward in [('a', .75), ('b', .25)]])
+    rows = [r for cohort in (cohorts[::-1] if race_first else cohorts) for r in cohort]
+    path = tmp_path / 'mixed'
+    path.mkdir()
+    (path / 'index.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    result = CliRunner().invoke(app, ['results', '--arm', f'mine={path}', '--metric', 'reward', '--json'])
+    assert result.exit_code == 0, result.output
+    arms = json.loads(result.output)['arms']
+    assert set(arms) == {'mine Parallel@2', 'mine S1'}
+    assert arms['mine Parallel@2']['reward'] == {'mean': .5, 'ci95': [.5, .5], 'tasks': 2}
+    assert arms['mine S1']['reward']['tasks'] == 1  # the race cohort has no S1
+
+
 def test_raw_run_reward_cli_and_option_errors(tmp_path):
     run = slurm_run(tmp_path, {agent: {**DONE, 'task_name': 'x', 'verifier_result': {'rewards': {'reward': reward}}}
                               for agent, reward in [('agent-001', .35), ('agent-002', .85)]})
@@ -839,10 +869,10 @@ def test_raw_run_reward_cli_and_option_errors(tmp_path):
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert data['arms'][run.name]['reward']['mean'] == pytest.approx(.6)
-    for option, size in [('--vote', 'run'), ('--select', '2')]:
-        result = runner.invoke(app, [*args, '--metric', 'reward', option, size])
-        assert result.exit_code == 1
-        assert '--metric reward is incompatible' in result.output and option in result.output
+    result = runner.invoke(app, [*args, '--metric', 'reward', '--vote', 'run'])
+    assert result.exit_code == 1 and '--metric reward is incompatible with --vote' in result.output
+    result = runner.invoke(app, [*args, '--metric', 'reward', '--select', '2'])
+    assert result.exit_code == 1 and '--select requires --selector-cache or --selector-spec' in result.output
     result = runner.invoke(app, [*args, '--metric', 'score'])
     assert result.exit_code == 2 and '--metric' in result.output
 
@@ -854,7 +884,7 @@ def test_raw_run_reward_cli_and_option_errors(tmp_path):
 def test_reward_cli_rejects_selector_options_without_select(tmp_path, option, value):
     result = CliRunner().invoke(app, ['results', str(tmp_path), '--metric', 'reward', option, value])
     assert result.exit_code == 1
-    assert '--metric reward is incompatible with --vote, --select and selector options' in result.output
+    assert 'selector options require --select' in result.output
 
 
 def test_baseline_orientation_and_unmatched_tasks(tmp_path):

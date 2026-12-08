@@ -156,8 +156,10 @@ bucket's root. Each run goes to one leaf:
   `legion results` prints by accuracy gets an entry (`name: accuracy`), and each arm it prints
   by reward gets one too (`name: reward`). Both entries have `value` (the mean) and `params`
   (its `ci95` and `tasks`). The two sets of arms are the same except in a parallel leaf: there
-  the accuracy arms are `S1`, `Pass@k`, `Vote@k` (and `Select@k` with a selector), and the one
-  reward arm is `Parallel@k` (in a sweep, `ARM S1`, ... and `ARM`). Each accuracy arm also gets the derived latency (`name: latency_s`: mean, with
+  the accuracy arms are `S1`, `Pass@k`, `Vote@k` (and `Select@k` with a selector), and the
+  reward arms are `Parallel@k`, `S1` (and `Select@k`); a first-success run has
+  `Pass@k` and `Parallel@k` only (in a sweep, `ARM S1`, ... and `ARM`). Each arm also gets the
+  derived latency (`name: latency_s`: mean, with
   its median, ci95 and tasks) and token means (`output_tokens`, `total_tokens`). `reducer` is
   the arm's name, and metadata `rates` holds the token rates the latency uses.
   `primary_metric` is the accuracy entry of the arm the leaf's mode names: `serial`,
