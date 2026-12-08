@@ -10,7 +10,6 @@ from collections.abc import Iterator
 from typing import Any
 
 from legion.client import Client, ClientError
-from legion.models import AGENT_NAME_RE
 
 STALE_S = 120.0  # a health snapshot older than this: the controller's prober is not running
 FAILING = ("world_down", "provider_down")  # world_pending (Slurm PENDING) is degraded  # snapshot alerts that make the verdict `failing`
@@ -71,7 +70,8 @@ def events(client: Client, name: str, *, after: int = 0, follow: bool = False,
     """Pages `{"events": [normalised, ...], "next": cursor}` of a swarm's or an agent's stream
     (a removed agent's too) after `after`, only the names starting with `prefix`; `follow`
     long-polls (until `timeout` s, if given). `raw`: the stored events as they are."""
-    is_swarm = not (client.as_agent or AGENT_NAME_RE.match(name)) and client.is_swarm(name)
+    # Ask the controller: a swarm's name may end in `-NNNN` like an agent's (a timestamp suffix).
+    is_swarm = not client.as_agent and client.is_swarm(name)
     agent = None
     if not is_swarm and not raw:
         try:

@@ -300,8 +300,29 @@ def test_events_of_a_removed_agent(monkeypatch):
         return {"events": evs, "next": 1}
 
     monkeypatch.setattr(Client, "_call", call)
+    monkeypatch.setattr(Client, "_found", lambda _, path: None)  # no swarm, no live agent
     (page,) = fs.events(Client(), "w-0001")
     assert page["events"][0]["name"] == "agent.turn_ended" and page["events"][0]["agent"] == "w-0001"
+
+
+def test_events_of_a_swarm_whose_name_ends_in_a_timestamp(monkeypatch):
+    name = "readme-audit-20261112-094813"  # matches AGENT_NAME_RE, yet it is a swarm
+    paths = []
+
+    def call(_, method, path, **kw):
+        paths.append(path)
+        if path.startswith("/agents/"):
+            from legion.client import ClientError
+            raise ClientError(f"404: no agent {name}", 404, "{}")
+        return {"events": [{"type": "crash", "ts": "t", "agent": "", "data": {"target": "w"}}],
+                "next": 1}
+
+    monkeypatch.setattr(Client, "_call", call)
+    monkeypatch.setattr(Client, "_found",
+                        lambda _, path: {"name": name} if path == f"/swarms/{name}" else None)
+    (page,) = fs.events(Client(), name)
+    assert paths == [f"/swarms/{name}/events"]
+    assert page["events"][0]["name"] == "worker.crashed" and page["events"][0]["swarm"] == name
 
 
 def test_status_prints_the_age_of_heartbeat_and_snapshot_numbers(monkeypatch):
