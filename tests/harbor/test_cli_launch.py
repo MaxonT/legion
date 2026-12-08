@@ -23,6 +23,7 @@ from legion.harbor.config import Config
 from legion.harbor.spec import Spec
 from legion.models import Inference, load_spec_yaml
 from legion.ops import UNENFORCED, SpecError, check_spec, read_spec
+from legion.tools.loader import check_args
 
 EXPERIMENTS = Path(__file__).parents[2] / "experiments"
 FIXTURES = Path(__file__).parents[1] / "fixtures"
@@ -209,14 +210,25 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
 
 def test_the_antbench_spec_compiles(monkeypatch, pins):
     """The launcher compiles it; the world job's env launcher reads its block and roster."""
-    env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK_REPO": "ns/tasks",
-           "ANTBENCH_TASK_REVISION": "c" * 40}
-    swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", "c" * 40, env)
+    rev = load_spec_yaml((EXPERIMENTS / "antbench" / "team.yaml").read_text())["task"]["revision"]
+    swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, {"BUCKET_ID": "ns/runs"})
+    level3 = {"BUCKET_ID": "ns/runs", "LOOP_UNTIL": "105m", "RUN_TIMEOUT": "7800",
+              "TRIAL_HOURS": "2", "BUDGET_USD": "150"}  # README.md's levels
+    h = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, level3).types["agent"].harbor
+    assert h.config["limits"]["trial_hours"] == 2
     ts = swarm.types["agent"]
-    assert {"E2B_API_KEY", "ANTBENCH_ENV_SECRET"} <= set(ts.secrets)
+    assert "ANTBENCH_ENV_SECRET" in ts.secrets
     config, _ = env_world.load(EXPERIMENTS / "antbench" / "team.yaml", {})
     # the worker expands the prefix: HF Jobs sets it only inside the network group
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}antbench:8000"
+    # comms none: AntBench's three tools (text or binary add advertise, README.md)
+    assert list(config.tools) == ["observe", "ready", "action"]
+    action = config.tools["action"].parameters
+    move = {"run_id": "r", "action_seq": 1, "direction": [1, 0], "mode": "lift"}
+    assert check_args(action, move) is None
+    assert "must be one of" in check_args(action, {**move, "direction": [2, 0]})
+    binary = {"properties": {"advertisement": {"type": "integer", "enum": [0, 1]}}}
+    assert check_args(binary, {"advertisement": 1}) is None
 
 
 def test_links_in_the_shipped_folders_and_init(tmp_path, pins):
