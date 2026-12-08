@@ -358,15 +358,48 @@ def test_index_without_summary_preserves_recorded_rates_and_rejects_invalid_meta
     trial_result(bucket / 'agent/a/harness/results/t1', 't1')
     write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
     out = tmp_path / 'out'
-    export.export([export.Source('run', bucket=bucket)], out, export.Secrets(shell=False),
+    export.export([export.Source('runs', bucket=bucket)], out, export.Secrets(shell=False),
                   prefill_rate=120, decode_rate=10)
     (out / 'summary.json').unlink()
+    (out / 'runs').rename(tmp_path / 'job')  # a tracked leaf's layout, with a job named `runs`
+    (out / 'runs').mkdir()
+    (tmp_path / 'job').rename(out / 'runs/runs')
     assert comparison.compare([out])['rates'] == {'prefill_rate': 120, 'decode_rate': 10}
     assert comparison.compare([out], decode_rate=20)['rates'] == {'prefill_rate': 120, 'decode_rate': 20}
-    meta = out / 'run/latency.json'
+    meta = out / 'runs/runs/latency.json'
     meta.write_text(json.dumps({**json.loads(meta.read_text()), 'decode_rate': 0}))
     with pytest.raises(ValueError, match='finite and positive'):
         comparison.compare([out])
+
+
+def test_a_tracked_leaf_with_a_job_named_result_json_reads_it_under_runs(tmp_path):
+    """A leaf's runs/result.json/ is a job folder, not the result file of a job named `runs`."""
+    bucket = tmp_path / 'bucket'
+    trial_result(bucket / 'agent/a/harness/results/t1', 't1')
+    write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+    out = tmp_path / 'out'
+    export.export([export.Source('result.json', bucket=bucket)], out, export.Secrets(shell=False),
+                  prefill_rate=120, decode_rate=10)
+    (out / 'summary.json').unlink()
+    (out / 'runs').mkdir()
+    (out / 'result.json').rename(out / 'runs/result.json')  # a tracked leaf's layout
+    assert comparison.compare([out], decode_rate=20)['rates'] == {'prefill_rate': 120, 'decode_rate': 20}
+
+
+def test_an_export_with_a_job_named_runs_reads_each_job_beside_its_index(tmp_path):
+    """A job named `runs` whose Trial is named like another job (runs/t1 beside t1/): t1's
+    latency records are its own folder's, not that Trial's."""
+    sources = []
+    for job, trial in (('runs', 't1'), ('t1', 't2')):
+        bucket = tmp_path / job / 'bucket'
+        trial_result(bucket / 'agent/a/harness/results' / trial, trial)
+        write(bucket / 'agent/a/harness/sessions/s.jsonl', pi_session('safe'))
+        sources.append(export.Source(job, bucket=bucket))
+    out = tmp_path / 'out'
+    export.export(sources, out, export.Secrets(shell=False), prefill_rate=120, decode_rate=10)
+    (out / 'summary.json').unlink()
+    assert (out / 'runs/t1').is_dir() and (out / 't1/latency.json').is_file()
+    assert comparison.compare([out], decode_rate=20)['rates'] == {'prefill_rate': 120, 'decode_rate': 20}
 
 
 @pytest.mark.parametrize('mode', [None, 'parallel'])

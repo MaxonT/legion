@@ -130,6 +130,11 @@ def _clock_scope(mode: str | None, planned: int | None, agents: set[str], meta: 
             'partial_cohort': len(agents) < (planned or 0) or bool(observed - streamed)}
 
 
+def tracked_summary(doc) -> bool:
+    """A `legion export --push-to-hub` leaf's summary.json: its index.jsonl rows are read instead."""
+    return isinstance(doc, dict) and 'primary_metric' in doc and 'metadata' in doc
+
+
 def replay_rates(rows: list[dict], *, rerating: bool = False) -> dict:
     measured = {tuple(latency_module.recorded_rates(r.get('_rates') or {}).values()) for r in rows
                 if r.get('latency_s') is not None or r.get('agent_latency_complete')}
@@ -307,6 +312,14 @@ def _mode_rows(run: results.RunResult, selector_artifacts: list[str] | None) -> 
 
 
 
+def job_dir(root: Path, name: str) -> Path | None:
+    """An export's job folder: under runs/ in a tracked leaf, else beside its index.jsonl. A
+    runs/ with a result.json file is a job named `runs` in an export, not a leaf's runs/."""
+    runs = export.safe_dir(root, 'runs')
+    leaf = runs is not None and export.safe_file(runs, 'result.json') is None
+    return export.safe_dir(runs if leaf else root, name)
+
+
 def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list[str] | None = None) -> list[dict]:
     rows = [r for r in _rows(index) if (job is None or r.get('job') == job)
             and r.get('selected') is not False]
@@ -325,7 +338,7 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
         if row.get('status') in export.UNSETTLED:
             raise ValueError(f'{name}: unsettled attempt')
         if name not in cache:
-            folder = export.safe_dir(index.parent, name)
+            folder = job_dir(index.parent, name)
             meta = _latency_metadata(export.safe_file(folder, 'latency.json') if folder else None)
             record = export.safe_file(folder, latency_module.RECORD) if folder else None
             cohort = jobs[name]
@@ -371,7 +384,8 @@ def _read_index(index: Path, job: str | None = None, *, selector_artifacts: list
                 row['agent_latency_s'] = None
         row['_source'] = str(index.resolve())
         if selector_artifacts is not None:
-            trial = export.safe_dir(index.parent / name, row.get('trial') or '')
+            folder = job_dir(index.parent, name)
+            trial = export.safe_dir(folder, row.get('trial') or '') if folder else None
             row['_candidate'] = extract(trial, row.get('answer'), selector_artifacts) if trial else ((row.get('answer') or '').strip() or None, None)
             row['_selector_config'] = row.get('selector_config')
     return rows
@@ -744,7 +758,7 @@ def rerate(rows: list[dict], *, prefill_rate: float, decode_rate: float) -> list
             continue
         if not source or Path(source).name != 'index.jsonl':
             raise ValueError(f'{name}: rate replay requires an exported index and latency records')
-        base = export.safe_dir(Path(source).parent, name) if isinstance(name, str) else None
+        base = job_dir(Path(source).parent, name) if isinstance(name, str) else None
         record = export.safe_file(base, 'latency.jsonl') if base else None
         meta_path = export.safe_file(base, 'latency.json') if base else None
         if record is None or meta_path is None:

@@ -53,6 +53,8 @@ def compare(paths: list[Path], *, named: dict[str, Path] | None = None, baseline
         summary_path = path / 'summary.json' if path.is_dir() else path if path.name == 'summary.json' else path.parent / 'summary.json'
         has_summary = summary_path.is_file()
         doc = json.loads(summary_path.read_text()) if has_summary else None
+        if evidence.tracked_summary(doc) and (summary_path.parent / 'index.jsonl').is_file():
+            has_summary, doc = False, None
         if has_summary and (not isinstance(doc, dict) or doc.get('format') != 'legion-summary/1'):
             raise ValueError(f'{summary_path}: unknown summary format')
         if doc:

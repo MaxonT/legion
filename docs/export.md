@@ -79,6 +79,98 @@ The compiled spec comes from the controller's checkpoint in the bucket
 (`controller/<swarm>/state.db`). Only its `swarms` table is read, from a private temporary folder,
 because the file also holds the agents' tokens.
 
+## Track evals
+
+`--push-to-hub` (or `--push_to_hub`) also uploads the exported runs to an eval bucket laid out
+for comparing models, benchmarks and modes:
+
+```sh
+legion export runs/aops-sweep --out runs-view --push-to-hub
+legion export "hf://buckets/my-org/my-run-bucket/team-*" --out runs-view \
+  --push-to-hub --hub-bucket-id my-org/my-evals
+```
+
+The bucket is `--hub-bucket-id`'s (or `--hub_bucket_id`'s), given as a spec's `bucket_id`:
+`NS/NAME`, or a bare `NAME` in HF_TOKEN's account. Without it, the bucket is `legion-evals` in
+HF_TOKEN's account. A missing bucket is created private, and a public one is refused, checked
+before the export and again after the upload. `--hub-bucket-id` needs `--push-to-hub`. An
+`hf://buckets/` URL or a prefix inside the bucket is refused, since leaves always start at the
+bucket's root. Each run goes to one leaf:
+
+```
+<model org>/<model name>/main/<benchmark>/<mode>/<timestamp>_<digest>/
+  summary.json     metadata, primary_metric and metrics; written last
+  index.jsonl      the leaf's rows of index.jsonl
+  manifest.json    the runs (job, attempt, status, spec_digest, spec source) and their compiled
+                   specs by spec_digest
+  runs/<job>/...   the exported job, as above; `legion results <leaf>` reads it there
+```
+
+- **One leaf per Legion arm.** A leaf holds the runs of one arm as `legion results` prints it
+  for the export: a sweep `arm`, else the runs' mode (`serial`, `Team@k`). A parallel run's
+  arms (`S1`, `Pass@k`, `Vote@k`, `Select@k`, `Parallel@k`) share one leaf. A token-matched
+  sweep, whose cells differ only in their budgets, is one arm and one leaf, as are an arm's
+  problems; each seed arm gets its own. Two configs of one mode, model and benchmark exported
+  together are one arm, as `legion results` prints them (each task's scores averaged); the
+  export prints a note naming the settings they differ in. An arm whose runs would need two
+  paths (two models, benchmarks or team sizes) is not tracked ("not tracked: arm NAME spans
+  ...": export them separately), nor an arm with a run that is not tracked.
+- **Path parts** come from the runs' compiled specs: the controller's checkpoint for a bucket
+  run (HF Jobs), `run.json` for a local run, and a Slurm run's `experiment/spec.yaml` compiled
+  offline (manifest.json says which). The model is the types' (`mixed/<hash>` when they differ),
+  the revision is `main` (a spec names no model revision), the benchmark is the task's `dataset` name when it has one (also in
+  `dataset_config`), else the task repo's name, and the mode is the spec's `mode:` with its
+  planned agents k (as the index rows give them): `serial`, `parallel@k` or `team@k`
+  (`team@dynamic` when spawned agents leave k unknown). A run without `mode:` is not tracked.
+- **Leaf name**: the start of the leaf's newest run (a sweep attempt's start, else its
+  job's), UTC to the millisecond, then the first 8 hex digits of a digest of the files the
+  leaf uploads (its jobs, `index.jsonl`, `manifest.json` and `summary.json`, as cleaned), e.g.
+  `2026-12-01T09:30:00.000_1a2b3c4d`. The full digest is in `manifest.json` and
+  `summary.json`. A run with no known start is still in the leaf. The same export of the same
+  runs always makes the same leaf, so tracking again skips a leaf whose `summary.json` is there
+  ("already tracked") and uploads again one without it (an upload that stopped). Two exports
+  that differ in anything they upload make two leaves, even with the same newest start. That
+  covers other runs, other `--prefill-rate` / `--decode-rate`, other `--secrets` and another
+  Legion version. Bucket writes are not transactional, so two exports never write to one leaf.
+  A leaf is never overwritten, and a retried cell or a new run makes a new leaf beside the old
+  one.
+- **Score**: copied from what `legion results` computes on the export
+  ([single-mode results](results.md#single-mode-results)), never computed here. Each arm
+  `legion results` prints by accuracy gets an entry (`name: accuracy`), and each arm it prints
+  by reward gets one too (`name: reward`). Both entries have `value` (the mean) and `params`
+  (its `ci95` and `tasks`). The two sets of arms are the same except in a parallel leaf: there
+  the accuracy arms are `S1`, `Pass@k`, `Vote@k` (and `Select@k` with a selector), and the one
+  reward arm is `Parallel@k` (in a sweep, `ARM S1`, ... and `ARM`). Each accuracy arm also gets the derived latency (`name: latency_s`: mean, with
+  its median, ci95 and tasks) and token means (`output_tokens`, `total_tokens`). `reducer` is
+  the arm's name, and metadata `rates` holds the token rates the latency uses.
+  `primary_metric` is the accuracy entry of the arm the leaf's mode names: `serial`,
+  `Pass@k` for `parallel@k` (every parallel run has it, races included), `Team@k`. For
+  `team@dynamic` it is the `Team@k` of the agents the team ran. In a sweep it is the arm as
+  `legion results` names the arm's runs (`ARM Pass@k`, else `ARM`). The leaf's other arms
+  are only extra entries; a leaf without that arm isn't tracked. A sample is a task:
+  `total_samples` is the primary arm's task count, `scored_samples` and
+  `completed_samples` its scored tasks, and `status` is `success` when they are equal, else
+  `error` (fewer scored than total). A leaf with no scored task is not uploaded
+  ("not tracked: arm NAME (0 scored tasks of N)").
+- **Metadata**: the leaf's arms and the settings that tell configs apart (agents, output
+  budget, reasoning effort, loop limits, tools, board, `stop_on_success`, endpoint), each null
+  when the leaf's runs, or a run's roles, disagree (a token-matched sweep's budgets), and so is
+  the `spec_digest`, a hash of the compiled spec (infrastructure included) without the run
+  name, task selector, endpoint URLs and board Space. Fields Legion does not record
+  (`error_types`, `retried_samples`, `temperature`, ...) are null. manifest.json's specs are
+  copies with the runs' secrets redacted, so a digest may not reproduce from them.
+  `revision` is null. `context_length` is the window the model is served with, as the
+  controller pins it (`resolved_model.context_window`, e.g. vLLM's `max_model_len`), else the
+  spec's `inference.context_window`. A Slurm run's spec is compiled offline, so it has only the
+  latter.
+- Only a sweep's selected attempts are tracked. A sweep with a cell not settled yet (`pending`,
+  `preparing`, `running`, ...), a sweep attempt folder in such a phase, or a local run that has
+  not ended is refused before anything is exported. A Slurm or bucket run has no end marker:
+  track it after `legion stop`. A run without a spec, `mode:` or task repo, or whose
+  spec doesn't compile, is skipped ("not tracked: NAME ..."). A run with no Trial, which `legion results` leaves out, joins the one
+  leaf of its path and sweep arm; with no such leaf it is skipped ("no scored rows"). Each
+  leaf's line is printed as it is uploaded.
+
 ## Derived latency
 
 A run's wall-clock time depends on serving load (queueing, batching, a slow lane), so the export
