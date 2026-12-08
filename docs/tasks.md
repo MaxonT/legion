@@ -134,14 +134,6 @@ With separate mode and neither a verifier image nor a verifier build definition,
 reuses the task environment and uploads `tests/`. Never include verifier secrets or
 solutions in the task image.
 
-Public `cr.hf.co` images are anonymously pullable. Private images need
-registry credentials available to the container engine: a local Docker or Podman login
-can supply them (`printf '%s' "$HF_TOKEN" | docker login cr.hf.co -u oauth2 --password-stdin`,
-or substitute `podman`). `HF_TOKEN` alone does not configure local Compose or Slurm's
-job-local Podman registry login, including for separate verifiers. OpenEnv can
-publish private repositories with `--private --no-verify-public`, but anonymous preflight
-and HF Sandbox require public images; do not assume private image access on other backends.
-
 Legion's local compute supports `docker`, `podman`, `hf-sandbox`, and `e2b` backends;
 Slurm supports `podman` and `hf-sandbox`; `hf-jobs` supports `hf-sandbox` and `e2b`.
 The Docker and Podman engines use the Harbor prebuilt path above. HF Sandbox requires a
@@ -152,6 +144,22 @@ template key hashes `environment/` files when present and ignores `docker_image`
 `force_build=false`, changing only the digest while leaving the Dockerfile unchanged can
 reuse an older template. Change the environment contents as well when updating the image
 and verify the new template. Daytona is not a Legion backend.
+
+### Use a private Hub container image
+
+Public `cr.hf.co` images can be pulled anonymously. To publish a private image with
+OpenEnv, use `--private` and skip the anonymous pull preflight with `--no-verify-public`.
+In Legion, point `[environment].docker_image` or `[verifier.environment].docker_image`
+at the private tag or digest, or use it in a Dockerfile `FROM` instruction.
+
+Export an `HF_TOKEN` with read access to the container repository before a local
+Docker or Podman launch. For Slurm Podman, set the worker's `HF_TOKEN` in the
+[cluster secrets file](slurm.md#cluster-profile). Legion gives the host container
+client temporary registry credentials for the task and separate verifier. A non-blank
+`HF_TOKEN` takes precedence over an existing `cr.hf.co` login. Local runs without a
+token leave registry authentication to the Compose provider. Legion keeps the worker's
+`HF_TOKEN` out of the task's Compose environment, where `${HF_TOKEN}` is empty
+unless set explicitly via `[environment.env]`.
 
 ## Grade in the verifier
 
@@ -250,12 +258,16 @@ The `grep` covers `legion`, `LEGION_*` and `.legion/`: a task that names them de
 Legion, and that part belongs in `experiments/<exp>/`. Run it over any generators, graders or
 scripts outside `tasks/` too.
 
-`harbor run` uses Docker by default; add `-e podman` where there is no Docker. For a verifier
-with `network_mode = "allowlist"`, plain Harbor 0.25.0 on podman needs a Compose V2 provider
-behind `podman compose` (docker-compose over `podman.socket`): it applies the allowlist with
-`compose exec --no-TTY`, which podman-compose 1.x, as on the HF cluster, rejects. Legion's
-`podman` backend works around this ([envs.py](../src/legion/harbor/envs.py)), so the same task
-runs under Legion either way.
+`harbor run` uses Docker by default. Add `-e podman` to use Podman. Standalone Harbor
+uses the engine's existing login for private `cr.hf.co` images. To log in, run
+`printf '%s' "$HF_TOKEN" | docker login cr.hf.co -u oauth2 --password-stdin` or substitute
+`podman`.
+
+For a verifier with `network_mode = "allowlist"`, plain Harbor 0.25.0 on podman needs a
+Compose V2 provider behind `podman compose` (docker-compose over `podman.socket`). Harbor
+applies the allowlist with `compose exec --no-TTY`, which podman-compose 1.x, as on the HF
+cluster, rejects. Legion's [`podman` backend](../src/legion/harbor/envs.py) works around
+this, so the same task runs under Legion either way.
 
 ## Where things live
 
