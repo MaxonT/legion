@@ -61,7 +61,8 @@ def fast_backoff(monkeypatch):
     monkeypatch.setattr(wmain, "_retry_delay", lambda attempt, retry_after: 0.01)
 
 
-def make(tmp_path, ctrl, store, *, budget=20.0, turn_time=0.05, adapters=None):
+def make(tmp_path, ctrl, store, *, budget=20.0, turn_time=0.05, adapters=None,
+         adapter_cls=ScriptedAdapter):
     cfg = WorkerConfig(url="http://controller", token="tok", worker_id=WID, swarm="sw",
                        type="researcher", deadline=utcnow() + timedelta(hours=1), bucket=None,
                        work_root=tmp_path / "agents", heartbeat_interval=0.1,
@@ -70,7 +71,7 @@ def make(tmp_path, ctrl, store, *, budget=20.0, turn_time=0.05, adapters=None):
     adapters = adapters if adapters is not None else {}
 
     def factory(name, sp):
-        adapters[name] = ScriptedAdapter(tmp_path / "home" / name, turn_time=turn_time)
+        adapters[name] = adapter_cls(tmp_path / "home" / name, turn_time=turn_time)
         return adapters[name]
 
     client = ControllerClient(cfg.url, cfg.token, transport=httpx.MockTransport(ctrl.handler))
@@ -165,10 +166,71 @@ async def test_a_preemption_during_a_drain_finishes_its_sync(tmp_path):
     await asyncio.sleep(0.1)  # the drain waits for the turn
     os.kill(os.getpid(), signal.SIGUSR1)
     assert await asyncio.wait_for(run, 25) == PREEMPT_EXIT
-    assert worker.preempt_synced and set(sync.pushed) == {"researcher-0000"}
+    assert worker.preempt_synced and sync.pushed == ["researcher-0000"]
     assert f"sw/_workers/{WID}/preempted.json" in store.files
     assert ctrl.heartbeats[-1].preempted is True
     await asyncio.wait_for(draining, 5)
+
+
+class ClosingAdapter(ScriptedAdapter):
+    """An adapter with a Trial to close: a graded close (drain's) waits until a cancel
+    (`close(0)`, preempt's) ends it, like a verifier cut short."""
+
+    def __init__(self, home, **kw) -> None:
+        super().__init__(home, **kw)
+        self.closing = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def close(self, timeout=None):
+        if timeout == 0:
+            self.cancelled.set()
+            return
+        self.closing.set()
+        await self.cancelled.wait()
+
+
+async def test_a_preemption_while_a_drain_closes_the_trial_syncs_once(tmp_path):
+    """SIGUSR1 while a drain awaits close() (the Trial is being graded): preempt() syncs the
+    agent, and the drain does not push it a second time once its close() returns."""
+    store = SlowStore(delay=0.5)
+    ctrl = FakeController()
+    ctrl.batches = [[AssignCommand(agent="researcher-0000", type="researcher",
+                                   spec=spec(idle_grace="10s"), restore=False)]]
+    adapters = {}
+    worker, _, sync = make(tmp_path, ctrl, store, adapters=adapters, adapter_cls=ClosingAdapter)
+    run = asyncio.create_task(worker.run())
+    await until(lambda: "researcher-0000" in worker.agents, timeout=5)
+    draining = asyncio.create_task(worker.drain("deadline"))
+    await asyncio.wait_for(adapters["researcher-0000"].closing.wait(), 5)
+    os.kill(os.getpid(), signal.SIGUSR1)
+    assert await asyncio.wait_for(run, 25) == PREEMPT_EXIT
+    await asyncio.wait_for(draining, 5)
+    assert worker.preempt_synced and sync.pushed == ["researcher-0000"]
+    assert ctrl.heartbeats[-1].preempted is True
+
+
+async def test_a_turn_a_drain_cut_stays_interrupted_when_a_preemption_follows(tmp_path):
+    """A drain's deadline cuts a running turn, then SIGUSR1 lands while the drain awaits
+    close(): the last heartbeat still names the cut turn, so it resumes after the relaunch."""
+    store = SlowStore(delay=0.5)
+    ctrl = FakeController()
+    ctrl.batches = [[AssignCommand(agent="researcher-0000", type="researcher",
+                                   spec=spec(turn_timeout="10m"), restore=False),
+                     PromptCommand(agent="researcher-0000", prompt_id="p", text="long")]]
+    adapters = {}
+    worker, _, sync = make(tmp_path, ctrl, store, turn_time=600, adapters=adapters,
+                           adapter_cls=ClosingAdapter)
+    run = asyncio.create_task(worker.run())
+    await until(lambda: "researcher-0000" in worker.agents
+                and worker.agents["researcher-0000"].turn_id, timeout=5)
+    draining = asyncio.create_task(worker.drain("deadline", deadline=0.2))
+    await asyncio.wait_for(adapters["researcher-0000"].closing.wait(), 5)
+    os.kill(os.getpid(), signal.SIGUSR1)
+    assert await asyncio.wait_for(run, 25) == PREEMPT_EXIT
+    await asyncio.wait_for(draining, 5)
+    assert sync.pushed == ["researcher-0000"]
+    assert ctrl.heartbeats[-1].preempted is True
+    assert ctrl.heartbeats[-1].interrupted == ["researcher-0000"]
 
 
 async def test_preempt_is_bounded_by_the_budget(tmp_path):
