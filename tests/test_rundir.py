@@ -241,6 +241,9 @@ class FakeBucket:
     def __init__(self, found=None, fail=False):
         self.found, self.fail, self.ops = found, fail, []
 
+    def exists(self):
+        return True
+
     def upload(self, files):
         if self.fail:
             raise PermissionError("403 read-only token")
@@ -330,6 +333,35 @@ def test_missing_probe_on_delete_is_not_a_missing_bucket(tmp_path, monkeypatch):
     monkeypatch.setattr(bucket, "upload", missing)
     check = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport())
     assert check.ok is True and "will be created" in check.detail
+
+
+def test_missing_bucket_is_found_before_the_xet_upload(tmp_path, monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.errors import BucketNotFoundError
+
+    spec = _spec(tmp_path)
+    request = hf_httpx.Request("GET", "https://huggingface.co/api/buckets/ns/sh")
+    missing = hf_httpx.Response(404, request=request)
+    uploads = []
+
+    def bucket_info(self, bucket_id, **kwargs):
+        raise BucketNotFoundError("Bucket Not Found", response=missing)
+
+    def xet_upload(self, bucket_id, **kwargs):  # hf_xet keeps only the 404's text
+        uploads.append(bucket_id)
+        raise ConnectionError("Network error: Request error: HTTP status client error (404 Not Found), "
+                              f"domain: https://huggingface.co/api/buckets/{bucket_id}/xet-write-token")
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "bucket_info", bucket_info)
+    monkeypatch.setattr(huggingface_hub.HfApi, "batch_bucket_files", xet_upload)
+    check = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport())
+    assert check.ok is True and check.detail == "ns/sh: missing; will be created private by legion launch"
+    assert uploads == []
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "bucket_info", lambda self, bucket_id, **kwargs: None)
+    check = rundir.check_bucket(spec, {"HF_TOKEN": "t"}, rundir.InitReport())
+    assert check.ok is False and "not writable: ConnectionError" in check.detail
+    assert uploads == ["ns/sh"]
 
 
 def test_cache_deduplicates_concurrent_resolution():

@@ -553,6 +553,9 @@ def check_bucket(spec: SwarmSpec, env: Mapping[str, str], rep: InitReport,
             store = bucket_store(bucket_id, token)
             probe = f"{PROBE}-{secrets.token_hex(16)}"
             phase = "upload"
+            # huggingface_hub's Xet upload wraps a missing bucket's 404 in a ConnectionError
+            if "/" in bucket_id and not retry(store.exists, stop=cache.stop if cache else None):
+                return bucket_id, False
             try:
                 with tempfile.NamedTemporaryFile() as f:
                     retry(lambda: store.upload([(Path(f.name), probe)]), stop=cache.stop if cache else None)

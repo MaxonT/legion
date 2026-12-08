@@ -605,6 +605,17 @@ class HubBucketStore:
         self.api = HfApi(token=token)
         self.stats = stats or BucketStats()
 
+    def exists(self) -> bool:
+        """Whether the bucket exists (False on the Hub's plain 404, before any Xet upload)."""
+        from huggingface_hub.errors import BucketNotFoundError
+
+        self.stats.add("ops", "bucket_info")
+        try:
+            self.api.bucket_info(self.bucket_id)
+        except BucketNotFoundError:
+            return False
+        return True
+
     def upload(self, files: list[tuple[Path, str]]) -> None:
         for i in range(0, len(files), UPLOAD_CHUNK):
             self.stats.add("ops", "batch_bucket_files")

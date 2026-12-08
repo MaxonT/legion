@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 from huggingface_hub import HfApi
-from huggingface_hub.utils import HfHubHTTPError
+from huggingface_hub.errors import BucketNotFoundError
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
@@ -40,6 +40,9 @@ class BillingHub(FakeHubJobs):
         if self.fail:
             raise PermissionError("403: cannot create bucket")
         self.buckets.append((bucket_id, private, exist_ok))
+
+    def bucket_info(self, bucket_id):
+        pass
 
     def batch_bucket_files(self, bucket_id, *, add):
         self.uploads.append((bucket_id, [r for _, r in add]))
@@ -264,9 +267,10 @@ def test_init_reports_a_missing_bucket_without_creating_it(monkeypatch):
     monkeypatch.setattr("huggingface_hub.HfApi", lambda **_: hub)
 
     def missing(*_a, **_k):
-        raise HfHubHTTPError("missing", response=httpx.Response(
-            404, request=httpx.Request("POST", "https://huggingface.co/api/buckets/launcher/runs")))
+        raise BucketNotFoundError("missing", response=httpx.Response(
+            404, request=httpx.Request("GET", "https://huggingface.co/api/buckets/launcher/runs")))
 
+    monkeypatch.setattr(hub, "bucket_info", missing)
     monkeypatch.setattr(hub, "batch_bucket_files", missing)
     spec = SwarmSpec.model_validate({**make_spec().model_dump(), "namespace": "",
                                      "bucket_id": "runs"})
