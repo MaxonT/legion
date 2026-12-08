@@ -165,7 +165,7 @@ async def test_a_preemption_during_a_drain_finishes_its_sync(tmp_path):
     await asyncio.sleep(0.1)  # the drain waits for the turn
     os.kill(os.getpid(), signal.SIGUSR1)
     assert await asyncio.wait_for(run, 25) == PREEMPT_EXIT
-    assert worker.preempt_synced and set(sync.pushed) == {"researcher-0000"}
+    assert worker.preempt_synced and sync.pushed == ["researcher-0000"]
     assert f"sw/_workers/{WID}/preempted.json" in store.files
     assert ctrl.heartbeats[-1].preempted is True
     await asyncio.wait_for(draining, 5)

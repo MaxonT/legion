@@ -1018,7 +1018,12 @@ class Worker:
         loop = asyncio.get_running_loop()
         t0, snap = loop.time(), (self.sync.stats.snapshot() if self.sync else {})
         agents = list(self.agents.values())
-        cut = await asyncio.gather(*(rt.drain(deadline) for rt in agents), return_exceptions=True)
+        cut = await asyncio.gather(
+            *(rt.drain(deadline, cancelled=lambda: self._terminating or self.stale) for rt in agents),
+            return_exceptions=True,
+        )
+        if self._terminating or self.stale:  # the interrupting path owns cleanup and sync
+            return
         self._interrupted.update(rt.name for rt, c in zip(agents, cut, strict=True) if c is True)
         for rt, c in zip(agents, cut, strict=True):
             if isinstance(c, BaseException):  # the drain itself failed: its sync is not known
@@ -1028,8 +1033,6 @@ class Worker:
                 "drain: %d agents finished in %.1f s, %s; bucket %s", len(self.agents),
                 loop.time() - t0, f"NOT synced: {', '.join(unsynced)}" if unsynced else "all synced",
                 self.sync.stats.since(snap) if self.sync else {})
-        if self._terminating or self.stale:  # preempt(), terminate() or abandon() cut it short:
-            return  # its Trials were cancelled, and it ends the run once its own sync is done
         self._drain_done = True
         self._drained.set()
 
