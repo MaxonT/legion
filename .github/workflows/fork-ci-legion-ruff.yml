@@ -1,0 +1,20 @@
+name: fork-ci-legion-ruff
+on:
+  push:
+    branches: ['tmp/ci-legion-*']
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          python-version: "3.12"
+      - run: |
+          ruff=$(uv export --frozen --all-extras --no-hashes --no-emit-project | grep '^ruff==')
+          uvx --from "$ruff" ruff check
