@@ -233,6 +233,54 @@ async def test_a_turn_a_drain_cut_stays_interrupted_when_a_preemption_follows(tm
     assert ctrl.heartbeats[-1].interrupted == ["researcher-0000"]
 
 
+async def test_cut_turn_is_reported_while_another_agent_is_still_syncing(tmp_path):
+    class Adapter(ClosingAdapter):
+        async def close(self, timeout=None):
+            if self.home.name == "researcher-0001":
+                return
+            await super().close(timeout)
+
+    class GatedSync(RecordingSync):
+        def __init__(self, store):
+            super().__init__(store)
+            self.waiting = asyncio.Event()
+            self.release = asyncio.Event()
+            self.first = True
+
+        async def push(self, rt, **kw):
+            if rt.name == "researcher-0001" and self.first:
+                self.first = False
+                self.waiting.set()
+                await self.release.wait()
+            return await super().push(rt, **kw)
+
+    store = SlowStore(delay=0.01)
+    ctrl = FakeController()
+    ctrl.batches = [[AssignCommand(agent=n, type="researcher",
+                                   spec=spec(turn_timeout="10m"), restore=False)
+                     for n in names(2)],
+                    [PromptCommand(agent="researcher-0000", prompt_id="p", text="long")]]
+    adapters = {}
+    worker, _, _ = make(tmp_path, ctrl, store, turn_time=600, adapters=adapters,
+                        adapter_cls=Adapter)
+    run = asyncio.create_task(worker.run())
+    await until(lambda: len(worker.agents) == 2 and worker.agents["researcher-0000"].turn_id)
+    sync = GatedSync(store)
+    worker.sync = sync
+    for rt in worker.agents.values():
+        rt.sync = sync
+    draining = asyncio.create_task(worker.drain("deadline", deadline=0.2))
+    try:
+        await asyncio.wait_for(sync.waiting.wait(), 5)
+        await asyncio.wait_for(adapters["researcher-0000"].closing.wait(), 5)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        assert await asyncio.wait_for(run, 25) == PREEMPT_EXIT
+        assert ctrl.heartbeats[-1].interrupted == ["researcher-0000"]
+    finally:
+        sync.release.set()
+        await asyncio.wait_for(draining, 5)
+
+
 async def test_preempt_is_bounded_by_the_budget(tmp_path):
     store = SlowStore(delay=2.5)  # a bucket that hangs past the budget and the bound below
     ctrl = FakeController()

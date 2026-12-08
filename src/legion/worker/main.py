@@ -1019,7 +1019,8 @@ class Worker:
         t0, snap = loop.time(), (self.sync.stats.snapshot() if self.sync else {})
         agents = list(self.agents.values())
         cut = await asyncio.gather(
-            *(rt.drain(deadline, cancelled=lambda: self._terminating or self.stale) for rt in agents),
+            *(rt.drain(deadline, cancelled=lambda: self._terminating or self.stale,
+                       on_cut=lambda name=rt.name: self._interrupted.add(name)) for rt in agents),
             return_exceptions=True,
         )
         # a turn the deadline cut resumes after the restart, also when the drain was cut short
