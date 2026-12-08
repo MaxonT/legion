@@ -10,16 +10,16 @@ spec (`task.revision`): the world (`world/`: AntBench's service and `entrypoint.
 tasks (`tasks/<task>/`): the gates `antbench-ant`, the tunnel `antbench-ant-tunnel`, the boulder
 `antbench-ant-boulder`, and five seeded variants of each (`antbench-ant-gates-spread-<seed>`,
 `antbench-ant-tunnel-spread-<seed>`, `antbench-ant-boulder-random-<seed>`, seeds 881, 3834, 4065,
-6751 and 9378). `ANTBENCH_TASK` (`task.selector`) picks the task; each task's `world.env` holds
+6751 and 9378). Each also has a `-solo` twin for a one-ant `harbor run`, which this experiment does not use. `ANTBENCH_TASK` (`task.selector`) picks the task; each task's `world.env` holds
 the game's settings (layout, seed, comms), which the world reads: agents never read the file
 (`observe` shows some settings, not the seed). The task text names no harness: legion adds how
 to call the tools.
 
 The seeded variants make three levels. A run plays one task; set the level's values in
-`run.env`, and `ANT_STOP_AFTER_S` on the world job, which ends a game early (the world stops it
-at that much game time):
+`run.env`. The task's `world.env` ends a level 1 or 2 game early, at `ANT_STOP_AFTER_S` of game
+time (the world stops it); `-e ANT_STOP_AFTER_S=<s>` on the world job overrides it (0: no cap):
 
-| level | tasks | `ANT_STOP_AFTER_S` | `ANTBENCH_GOAL` | `LOOP_UNTIL` | `RUN_TIMEOUT` | `TRIAL_HOURS` |
+| level | tasks | game cap (`world.env`) | `ANTBENCH_GOAL` | `LOOP_UNTIL` | `RUN_TIMEOUT` | `TRIAL_HOURS` |
 |---|---|---|---|---|---|---|
 | 1 | `antbench-ant-boulder-random-<seed>` | 1800 | `carry a round boulder into a painted target patch` | 75m | 6000 | 1 |
 | 2 | `antbench-ant-tunnel-spread-<seed>` | 1800 | `carry a log through a tunnel` | 75m | 6000 | 1 |
@@ -158,13 +158,13 @@ uv run legion init $PWD/runs/antbench-1 --from runs/antbench-source --name antbe
 export HF_TOKEN HF_INFERENCE_TOKEN ANTBENCH_ENV_SECRET
 hf buckets create "$BUCKET_ID" --private --exist-ok   # the world job mounts it before launch
 REV=$(awk -F"'" '/^  revision:/ {print $2}' runs/antbench-1/experiment/spec.yaml)   # task.revision
-LEVEL=(-e ANT_STOP_AFTER_S=1800)   # levels 1 and 2; level 3: LEVEL=(); comms: add -e ANT_COMMS=...
+WORLD=()   # extra ANT_* for the world, e.g. (-e ANT_STOP_AFTER_S=120 -e ANT_COMMS=text)
 # 2. the world, in the run's network group as `antbench` (the spec's upstream); nothing public.
 #    Legion's launcher gets a venv of its own; AntBench needs only the image's Python.
 hf jobs run --detach --name antbench-world --flavor cpu-basic --timeout 2h \
   --network-group antbench-1 --network-alias antbench \
   --secrets ANTBENCH_ENV_SECRET -e ANTBENCH_TASK="${ANTBENCH_TASK:-antbench-ant}" \
-  -e ANTBENCH_OUT=/out/antbench-1 "${LEVEL[@]}" \
+  -e ANTBENCH_OUT=/out/antbench-1 "${WORLD[@]}" \
   -v "hf://datasets/HuggingFaceSwarms/antbench@$REV:/antbench" \
   -v "${W%/*}:/wheel:ro" -v runs/antbench-1/experiment:/spec \
   -v "hf://buckets/$BUCKET_ID/antbench:/out:rw" \

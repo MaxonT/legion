@@ -1,5 +1,5 @@
 # Ten agents each control one ant of an AntBench game, on HF Jobs: each agent a Trial of an
-# AntBench task (one of the dataset's 18, task.selector) in its own HF Sandbox. The AntBench
+# AntBench team task (one of the dataset's 18, task.selector) in its own HF Sandbox. The AntBench
 # world runs in one trusted job you start first, in the run's network group; agents reach it
 # through the world.* tools via the worker's gateway, which adds each ant's credential. The
 # score is the world's result.json, not a per-agent reward. Needs, cost, launch: README.md.
