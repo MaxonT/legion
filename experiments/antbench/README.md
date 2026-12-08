@@ -16,7 +16,7 @@ the game's settings (layout, seed, comms), which the world reads: agents never r
 to call the tools.
 
 The seeded variants make three levels. A run plays one task; set the level's values in
-`run.env`. The task's `world.env` ends a level 1 or 2 game early, at `ANT_STOP_AFTER_S` of game
+`run.env` (quote `ANTBENCH_GOAL`). The task's `world.env` ends a level 1 or 2 game early, at `ANT_STOP_AFTER_S` of game
 time (the world stops it); `-e ANT_STOP_AFTER_S=<s>` on the world job overrides it (0: no cap):
 
 | level | tasks | game cap (`world.env`) | `ANTBENCH_GOAL` | `LOOP_UNTIL` | `RUN_TIMEOUT` | `TRIAL_HOURS` |
