@@ -1,0 +1,390 @@
+"""resources.local_repo and the local_workspace tools against real Git, through the real
+gateway's /git route (smart HTTP, the token's agent as REMOTE_USER)."""
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+import pytest
+
+from legion.harbor.builtin.resources import gateway, local_repo
+from legion.harbor.tools.bundle import build_tool_bundle
+
+TOOLS_DIR = Path(local_repo.__file__).parents[1] / "tools"
+SEED_ENV = {"GIT_AUTHOR_NAME": "seed", "GIT_AUTHOR_EMAIL": "seed@x.invalid",
+            "GIT_COMMITTER_NAME": "seed", "GIT_COMMITTER_EMAIL": "seed@x.invalid",
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+00:00",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+AGENTS = ["agent-001", "agent-002"]
+
+
+def git_out(*args, env=None, check=True):
+    proc = subprocess.run(["git", *args], env={**os.environ, **SEED_ENV, **(env or {})},
+                          capture_output=True, text=True, check=False, timeout=30)
+    if check:
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout.strip()
+    return proc
+
+
+def make_seed(path, files):
+    path.mkdir(parents=True)
+    for name, text in files.items():
+        (path / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / name).write_text(text)
+    git_out("-C", str(path), "init", "-q", "-b", "main")
+    git_out("-C", str(path), "add", "-A")
+    git_out("-C", str(path), "commit", "-q", "-m", "Task source")
+    return git_out("-C", str(path), "rev-parse", "HEAD")
+
+
+@pytest.fixture
+async def team(tmp_path):
+    """A started resource on a seed behind a real gateway (its /git route), and an agent's
+    plain Git (clone, push) with the agent's token header, in a thread: the gateway serves on
+    the test's loop."""
+    started = []
+
+    async def start(files, **options):
+        seed_commit = make_seed(tmp_path / "seed", files)
+        resource = local_repo.Resource(
+            {"seed_repository": str(tmp_path / "seed"), "seed_commit": seed_commit,
+             "workspace": "/app", **options}, state_dir=tmp_path / "state", agents=[], secrets=[])
+        await resource.start()
+        gw = gateway.Resource({"port": 0}, state_dir=tmp_path / "gateway", agents=[], secrets=[])
+        gw.git = resource
+        started.append((resource, gw))
+        await gw.start()
+        tokens = {name: gw.bind(name)["env"]["LEGION_LOCAL_REPO_TOKEN"] for name in AGENTS}
+
+        async def as_agent(name, *args, check=True):
+            header = f"http.extraHeader=X-World-Token: {tokens[name]}"
+            return await asyncio.to_thread(git_out, "-c", header, *args, check=check)
+
+        return resource, f"{gw.url}/git/repo.git", tokens, seed_commit, as_agent
+
+    yield start
+    for resource, gw in started:
+        await gw.stop()
+        await resource.stop()
+
+
+def portable_tools(tmp_path):
+    bundle = build_tool_bundle(TOOLS_DIR, ["local_workspace.*"], tmp_path / "tools.tar.gz")
+    assert bundle.manifest["requires"] == ["gateway", "local_repo"]
+    portable = tmp_path / "portable"
+    with tarfile.open(bundle.archive) as archive:
+        archive.extractall(portable, filter="data")
+    return portable
+
+
+def old_git(tmp_path):
+    """A PATH directory whose git ignores GIT_CONFIG_COUNT/KEY_<n>/VALUE_<n>, as Git before
+    2.31 does (Ubuntu 20.04 ships 2.25, Debian 11 2.30.2)."""
+    folder = tmp_path / "old-git"
+    folder.mkdir()
+    git = shutil.which("git")
+    (folder / "git").write_text(f'#!/bin/sh\nunset GIT_CONFIG_COUNT\nexec {git} "$@"\n')
+    (folder / "git").chmod(0o755)
+    return folder
+
+
+async def workspace_tool(bundle, env, name, ok=True, **args):
+    proc = await asyncio.to_thread(
+        subprocess.run, [sys.executable, "-S", str(bundle / "bin/legion-tool"),
+                         "local_workspace." + name, "--json", json.dumps(args)],
+        env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert (proc.returncode == 0) == ok, proc.stdout + proc.stderr
+    return json.loads(proc.stdout) if ok else proc.stdout + proc.stderr
+
+
+async def test_two_agents_share_one_workspace_and_export_one_program(tmp_path, team):
+    source = {"app.py": "def run(): return 0\n", "data.txt": "a\n"}
+    resource, url, tokens, seed_commit, as_agent = await team(source, quota=100_000)
+    portable = portable_tools(tmp_path)
+    path = f"{old_git(tmp_path)}:{os.environ['PATH']}"  # the token must not need Git 2.31
+    envs, folders = {}, {}
+    for name in AGENTS:
+        folder = tmp_path / name / "app"  # each agent's own untouched task folder ("/app")
+        folder.mkdir(parents=True)
+        for file, text in source.items():
+            (folder / file).write_text(text)
+        binding = resource.bind(name)["env"]
+        assert binding["LEGION_LOCAL_REPO_GIT_DIR"] == local_repo.GIT_DIR_TARGET
+        assert not {"GIT_DIR", "GIT_WORK_TREE"} & binding.keys()  # plain git stays normal
+        envs[name] = {"PATH": path, "GIT_CONFIG_NOSYSTEM": "1",
+                      "GIT_CONFIG_GLOBAL": os.devnull, **binding,
+                      "LEGION_LOCAL_REPO_WORKSPACE": str(folder),
+                      "LEGION_LOCAL_REPO_GIT_DIR": str(tmp_path / name / "team-git"),
+                      "LEGION_LOCAL_REPO_URL": url, "LEGION_LOCAL_REPO_TOKEN": tokens[name],
+                      "LEGION_TOOLS_MANIFEST": str(portable / "manifest.json")}
+        folders[name] = folder
+    a, b = folders["agent-001"], folders["agent-002"]
+    ea, eb = envs["agent-001"], envs["agent-002"]
+    git_out("-C", str(a), "init", "-q", "-b", "task")  # a task-owned .git the verifier may use
+    git_out("-C", str(a), "commit", "-q", "--allow-empty", "-m", "task-owned")
+    task_head = git_out("-C", str(a), "rev-parse", "HEAD")
+
+    unauthorized = {**eb, "LEGION_LOCAL_REPO_TOKEN": "wrong"}
+    assert "Git failed" in await workspace_tool(portable, unauthorized, "status", ok=False)
+    assert "##" in (await workspace_tool(portable, ea, "status"))["status"]  # attaches lazily
+    attached = await workspace_tool(portable, ea, "attach")
+    assert attached["kept"] and attached["head"] == seed_commit
+    config = Path(ea["LEGION_LOCAL_REPO_GIT_DIR"]) / "config"
+    assert config.stat().st_mode & 0o777 == 0o600 and tokens["agent-001"] in config.read_text()
+    (a / "app.py").write_text("def run(): return 1\n")  # edited in place, in the task folder
+    await workspace_tool(portable, ea, "commit", files=["app.py"], message="Fix run")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+
+    # A stale publisher: B's push from the seed is refused and leaves B's work as it was,
+    # then publish merges A's work first.
+    (b / "data.txt").write_text("b\n")
+    stale = await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Data")
+    shell = ["--git-dir=" + eb["LEGION_LOCAL_REPO_GIT_DIR"], "--work-tree=" + str(b)]
+    refused = await asyncio.to_thread(  # the shell_git form: its config sends B's token
+        git_out, *shell, "push", "--force", "team", "HEAD:refs/heads/main", env={"PATH": path},
+        check=False)  # forced: the server decides
+    assert refused.returncode and "only fast-forward updates" in refused.stderr
+    assert git_out(*shell, "rev-parse", "HEAD") == stale["commit"]
+    assert (b / "data.txt").read_text() == "b\n"
+    published = await workspace_tool(portable, eb, "publish")
+    assert published["ok"] and (b / "app.py").read_text() == "def run(): return 1\n"
+    assert (await workspace_tool(portable, ea, "sync"))["ok"]
+    assert (a / "data.txt").read_text() == "b\n"
+    assert git_out("-C", str(a), "rev-parse", "HEAD") == task_head  # task-owned .git untouched
+
+    (a / "data.txt").write_text("from a\n")  # both edit the same line: a real conflict
+    await workspace_tool(portable, ea, "commit", files=["data.txt"], message="A data")
+    assert (await workspace_tool(portable, ea, "publish"))["ok"]
+    (b / "data.txt").write_text("from b\n")
+    await workspace_tool(portable, eb, "commit", files=["data.txt"], message="B data")
+    conflict = await workspace_tool(portable, eb, "publish")
+    assert not conflict["ok"] and conflict["stage"] == "merge"
+    assert "<<<<<<<" in (b / "data.txt").read_text()
+    (b / "data.txt").write_text("from a and b\n")
+    await workspace_tool(portable, eb, "commit", files=["data.txt"], message="Merge both")
+    final = await workspace_tool(portable, eb, "publish")
+    assert final["ok"]
+
+    # Over the quota: publishing again cannot help, and the hint's undo keeps the files.
+    (a / "big.bin").write_text("x" * 150_000)
+    await workspace_tool(portable, ea, "commit", files=["big.bin"], message="Big")
+    over = await workspace_tool(portable, ea, "publish")
+    assert not over["ok"] and "over its quota" in over["detail"]
+    undo = over["next"].split(": ", 1)[1].split(". Then", 1)[0]
+    assert undo.endswith("reset refs/remotes/team/main")
+    await asyncio.to_thread(subprocess.run, undo, shell=True, cwd=a, env=ea, check=True)
+    assert (a / "big.bin").is_file() and (await workspace_tool(portable, ea, "publish"))["ok"]
+
+    # Shell Git with a valid token still meets the server's policy: no rewrite, tag or delete.
+    clone = tmp_path / "clone"
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
+    for refspec in (seed_commit + ":refs/heads/main", "HEAD:refs/tags/forbidden",
+                    ":refs/heads/main"):
+        refused = await as_agent("agent-001", "-C", str(clone), "push", "--force", "origin",
+                                 refspec, check=False)
+        assert refused.returncode and "remote rejected" in refused.stderr, refused.stderr
+
+    (a / "app.py").write_text("broken = True\n")  # an individual workspace that differs from main
+    files = await resource.export(tmp_path / "export")
+    assert set(files) == {"repository", "metadata", "submission", "program"}
+    commit = json.loads((tmp_path / "export/commit.json").read_text())
+    assert commit["commit"] == final["head"] and commit["export"] == "ok"
+    assert commit["seed_commit"] == seed_commit
+    with tarfile.open(tmp_path / "export/program.tar") as program:
+        tree = {m.name: program.extractfile(m).read().decode() for m in program.getmembers()
+                if m.isfile()}
+    assert tree == {"app.py": "def run(): return 1\n", "data.txt": "from a and b\n"}
+    metadata = json.loads((tmp_path / "export/repository.json").read_text())
+    assert metadata["main"] == final["head"]
+    pushes = [(p["agent"], p["accepted"]) for p in metadata["pushes"]]
+    assert pushes == [("agent-001", True), ("agent-002", False), ("agent-002", True),
+                      ("agent-001", True), ("agent-002", True), ("agent-001", False),
+                      ("agent-001", False), ("agent-001", False), ("agent-001", False)]
+    assert metadata["pushes"][0]["changed"]["refs/heads/main"][0] == seed_commit
+
+
+async def test_program_tar_is_main_whatever_its_gitattributes(tmp_path, team):
+    """The tree's .gitattributes cannot hide files from program.tar or rewrite them."""
+    source = {".gitattributes": "src/** export-ignore\nversion.txt export-subst\n"
+                                "run.sh text eol=crlf\nid.txt ident\n",
+              "src/core.py": "x = 1\n", "version.txt": "$Format:%H$\n",
+              "run.sh": "#!/bin/sh\necho ok\n", "id.txt": "$Id$\n"}
+    resource, _, _, _, _ = await team(source)
+    await resource.export(tmp_path / "export")
+    with tarfile.open(tmp_path / "export/program.tar") as program:
+        tree = {m.name: program.extractfile(m).read().decode() for m in program.getmembers()
+                if m.isfile()}
+    assert tree == source
+    written = json.loads((tmp_path / "export/commit.json").read_text())["program_bytes"]
+    assert local_repo.tar_bound(resource.repository, "main") == written  # what pre-receive uses
+
+
+async def test_main_stays_under_export_max_and_branches_under_the_cap(tmp_path, team):
+    """The limit is on the tar itself: empty files hold no content but 512 bytes of header
+    each. A push cannot take main over it, and pushes cannot pass the branch cap, even at once."""
+    resource, url, _, seed_commit, as_agent = await team(
+        {f"empty-{i}.txt": "" for i in range(100)}, export_max=61_440)  # the seed's tar: 61440
+    clone = tmp_path / "clone"
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
+    for i in range(20):
+        (clone / f"more-{i}.txt").write_text("")
+    git_out("-C", str(clone), "add", "-A")
+    git_out("-C", str(clone), "commit", "-q", "-m", "more")
+    refused = await as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:main",
+                             check=False)
+    assert refused.returncode and "over the export limit of 61440" in refused.stderr
+    await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:side")
+    count = local_repo.BRANCHES * 3 // 5  # two of these pass the cap together, not alone
+    racing = await asyncio.gather(*(
+        as_agent("agent-001", "-C", str(clone), "push", "origin",
+                 *(f"HEAD:refs/heads/{p}{i}" for i in range(count)), check=False)
+        for p in "xy"))
+    assert sorted(r.returncode == 0 for r in racing) == [False, True]
+    assert any("more than 1000 branches" in r.stderr for r in racing)
+    assert len(local_repo.refs(resource.repository)) == 2 + count
+    resource.options.export_max = 1024  # the export's own cap, behind start and pre-receive
+    files = await resource.export(tmp_path / "export")
+    assert "program" not in files and not (tmp_path / "export/program.tar").exists()
+    commit = json.loads((tmp_path / "export/commit.json").read_text())
+    assert commit == {"commit": seed_commit, "branch": "main", "workspace": "/app",
+                      "seed_commit": seed_commit, "export": "too_large", "export_max": 1024}
+
+
+async def test_the_quota_holds_when_a_post_receive_fails(tmp_path, team):
+    """A push whose post-receive fails after Git updated the refs still counts."""
+    resource, url, _, _, as_agent = await team({"seed.txt": "seed\n"}, quota=100_000)
+    clone = tmp_path / "clone"
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
+    hook = Path(resource.hooks) / "post-receive"
+    original = hook.read_text()
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    for name in ("a.txt", "b.txt"):
+        (clone / name).write_text(name[0] * 60_000)  # 60 kB, compressing to almost nothing
+        git_out("-C", str(clone), "add", name)
+        git_out("-C", str(clone), "commit", "-q", "-m", name)
+        pushed = await as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:main",
+                          check=False)
+        hook.write_text(original)
+    assert "over its quota of 100000" in pushed.stderr and pushed.returncode
+    assert local_repo.size(resource.repository, "--all") < 100_000
+
+
+async def test_a_push_removes_what_killed_pushes_left(tmp_path, team):
+    """A push the gateway killed can leave its quarantine and a branch's ref lock behind: the
+    next push removes those older than 3 minutes, never a fresh one (a push in progress)."""
+    resource, url, _, _, as_agent = await team({"seed.txt": "seed\n"})
+    objects, heads = resource.repository / "objects", resource.repository / "refs" / "heads"
+    old = [objects / "tmp_objdir-incoming-old", heads / "main.lock", heads / "team" / "x.lock"]
+    fresh = objects / "tmp_objdir-incoming-fresh"
+    (old[0] / "pack").mkdir(parents=True)
+    fresh.mkdir()
+    old[2].parent.mkdir()
+    for lock in old[1:]:
+        lock.write_text("0" * 40 + "\n")
+    hour_ago = time.time() - 3600
+    for path in old:
+        os.utime(path, (hour_ago, hour_ago))
+    clone = tmp_path / "clone"
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
+    git_out("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "after a killed push")
+    await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:main")  # no lock
+    assert not any(path.exists() for path in old) and fresh.is_dir()
+
+
+async def test_the_quota_counts_history_and_many_small_blobs(tmp_path, team):
+    """The quota bounds everything all branches reach, uncompressed: many small, highly
+    compressible files are refused once their total passes it, also across pushes."""
+    resource, url, _, _, as_agent = await team({"README": "seed\n"}, quota=400_000)
+    assert git_out("-C", str(resource.repository), "config", "receive.maxInputSize") == str(
+        20 << 20)
+    clone = tmp_path / "clone"
+    await as_agent("agent-001", "clone", "-q", url, str(clone))
+
+    def add_files(prefix, count=20):  # 8 KiB files, each different, compressing to almost nothing
+        for i in range(count):
+            (clone / f"{prefix}{i}.txt").write_text(f"{prefix}{i}\n" + "0" * 8192)
+        git_out("-C", str(clone), "add", "-A")
+        git_out("-C", str(clone), "commit", "-q", "-m", prefix)
+
+    add_files("a")  # about 165 kB of 400 kB
+    await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:main")
+    git_out("-C", str(clone), "rm", "-q", "a*.txt")  # gone from the tree, still in history
+    add_files("b")
+    add_files("c")
+    refused = await as_agent("agent-001", "-C", str(clone), "push", "origin", "HEAD:side",
+                             check=False)
+    assert refused.returncode and "over its quota of 400000" in refused.stderr, refused.stderr
+    assert "side" not in git_out("-C", str(resource.repository), "branch")
+    metadata_dir = tmp_path / "export"
+    await resource.export(metadata_dir)
+    pushes = json.loads((metadata_dir / "repository.json").read_text())["pushes"]
+    assert [p["accepted"] for p in pushes] == [True, False]
+    git_out("-C", str(clone), "reset", "-q", "--hard", "HEAD~1")  # b alone fits: about 330 kB
+    await as_agent("agent-001", "-C", str(clone), "push", "-q", "origin", "HEAD:side")
+    # Two pushes at once that each fit (about 50 kB) but not together: exactly one lands.
+    base = git_out("-C", str(clone), "rev-parse", "HEAD")
+    for branch in ("x", "y"):
+        git_out("-C", str(clone), "checkout", "-q", "-b", branch, base)
+        add_files(branch, count=6)
+    racing = await asyncio.gather(*(
+        as_agent("agent-001", "-C", str(clone), "push", "origin", f"{b}:{b}", check=False)
+        for b in ("x", "y")))
+    assert sorted(r.returncode == 0 for r in racing) == [False, True]
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_an_unreaped_push_holds_no_reservation():
+    """A receive-pack killed under a worker that reaps nothing (PID 1) stays a zombie."""
+    child = subprocess.Popen(["true"])
+    while Path(f"/proc/{child.pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z":
+        time.sleep(0.01)
+    assert not local_repo._alive(child.pid) and local_repo._alive(os.getpid())
+    child.wait()
+
+
+async def test_an_old_host_git_is_refused(tmp_path, monkeypatch):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text("#!/bin/sh\necho 'git version 2.39.0'\n")
+    (fake / "git").chmod(0o755)
+    resource = local_repo.Resource({"seed_repository": "/seed", "seed_commit": "a" * 40,
+                                    "workspace": "/app"}, state_dir=tmp_path / "state",
+                                   agents=[], secrets=[])
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    with pytest.raises(RuntimeError, match=r"needs host Git 2\.39\.1"):
+        await resource.start()
+
+
+async def test_options_and_reused_state_are_checked(tmp_path, team):
+    options = {"seed_repository": "/seed", "seed_commit": "a" * 40, "workspace": "/app"}
+    for bad in ({"workspace": "/app"}, {**options, "workspace": "app"},
+                {**options, "seed_commit": "abc"}, {**options, "quota": 0}):
+        with pytest.raises(ValueError):
+            local_repo.Resource(bad, state_dir=tmp_path / "bad", agents=[], secrets=[])
+    resource, _, _, seed_commit, _ = await team({"a.txt": "a\n"})
+    other = tmp_path / "other"
+    other_commit = make_seed(other, {"b.txt": "b\n"})
+    for commit, state, error in ((seed_commit[::-1], tmp_path / "wrong", "not the prepared"),
+                                 (other_commit, resource.state_dir, "not seed_commit")):
+        again = local_repo.Resource({**options, "seed_repository": str(other),
+                                     "seed_commit": commit}, state_dir=state, agents=[],
+                                    secrets=[])
+        if state == resource.state_dir:
+            await resource.stop()  # the state's lock: one worker at a time
+        with pytest.raises(ValueError, match=error):
+            await again.start()
+        await again.stop()
+    small = local_repo.Resource({**options, "seed_repository": str(other), "export_max": 1024,
+                                 "seed_commit": other_commit}, state_dir=tmp_path / "small",
+                                agents=[], secrets=[])
+    with pytest.raises(ValueError, match="10240 bytes, over local_repo.export_max 1024"):
+        await small.start()  # every publish would be refused
+    await small.stop()
