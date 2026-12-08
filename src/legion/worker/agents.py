@@ -777,7 +777,9 @@ class AgentRuntime:
             self._stop_req = None
         self._defer_buffer(reason)
 
-    async def drain(self, deadline: float | None = None) -> bool:
+    async def drain(self, deadline: float | None = None, *,
+                    cancelled: Callable[[], bool] | None = None,
+                    on_cut: Callable[[], None] | None = None) -> bool:
         """No new starts; let the in-flight turn finish (bounded by its timeout, and by
         `deadline` s when given: then it is interrupted, `drain_deadline`); final sync. True
         when a turn was cut."""
@@ -793,12 +795,18 @@ class AgentRuntime:
                         await asyncio.wait_for(asyncio.shield(burst), deadline)
                     except TimeoutError:
                         cut = self.turn_id is not None or self.awaiting
+                        if cut and on_cut is not None:
+                            on_cut()
                         self._stop_req = "drain_deadline"
                         await burst
             finally:
                 self._stop_req = None
+        if cancelled is not None and cancelled():
+            return cut
         self._defer_buffer("draining")
         await self.close(self.verify_wait())
+        if cancelled is not None and cancelled():  # cut short while the Trial closed
+            return cut
         await self.sync_now("drain")
         return cut
 
